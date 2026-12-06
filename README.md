@@ -1,4 +1,5 @@
 # [Miruform](https://github.com/codemolde/Miruform)
+Available at itch.io for download [https://codemolde.itch.io/miruform]
 
 <img src="assets/icon.png" alt="Miruform Logo" width="160" />
 
