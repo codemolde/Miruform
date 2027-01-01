@@ -2051,7 +2051,7 @@ if (isElectron && app) {
 
       if (app && typeof app.setAboutPanelOptions === 'function') {
         const aboutIconPath = path.join(__dirname, 'assets', 'icon.png');
-        const appVer = (app && typeof app.getVersion === 'function' ? app.getVersion() : null) || '0.9.0';
+        const appVer = (app && typeof app.getVersion === 'function' ? app.getVersion() : null) || '0.9.1';
         app.setAboutPanelOptions({
           applicationName: 'Miruform',
           applicationVersion: appVer,
