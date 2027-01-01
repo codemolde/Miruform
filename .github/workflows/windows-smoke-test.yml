@@ -1,0 +1,101 @@
+name: Windows Smoke Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_installers:
+        description: "Also build & upload NSIS/portable .exe installers (slower)"
+        type: boolean
+        default: false
+
+jobs:
+  windows-smoke-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows app
+        shell: pwsh
+        run: |
+          if ("${{ inputs.build_installers }}" -eq "true") {
+            npm run dist:win
+          } else {
+            npx electron-builder --win dir
+          }
+
+      - name: Launch Miruform.exe and capture screenshot
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "smoke-artifacts" | Out-Null
+
+          $exePath = Resolve-Path "dist\win-unpacked\Miruform.exe"
+          Write-Host "Launching $exePath..."
+
+          $proc = Start-Process -FilePath $exePath `
+            -RedirectStandardOutput "smoke-artifacts\stdout.log" `
+            -RedirectStandardError "smoke-artifacts\stderr.log" `
+            -PassThru
+
+          $windowFound = $false
+          $windowTitle = ""
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 1
+            $matching = Get-Process -Name "Miruform" -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
+            if ($matching) {
+              $windowFound = $true
+              $windowTitle = ($matching | Select-Object -First 1).MainWindowTitle
+              Write-Host "Detected Miruform window: $windowTitle"
+              break
+            }
+          }
+
+          # Give Electron/Chromium a moment to finish initial render
+          Start-Sleep -Seconds 4
+
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bitmap.Save("smoke-artifacts\miruform-windows-smoke.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $graphics.Dispose()
+          $bitmap.Dispose()
+          Write-Host "Saved screenshot to smoke-artifacts\miruform-windows-smoke.png ($($bounds.Width)x$($bounds.Height))"
+
+          # Clean up Miruform processes
+          Get-Process -Name "Miruform" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          if (-not $windowFound) {
+            Write-Error "Miruform window did not appear within 30 seconds. Check smoke-artifacts logs and screenshot."
+            exit 1
+          }
+
+      - name: Upload screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-test-artifacts
+          path: smoke-artifacts/
+          retention-days: 7
+
+      - name: Upload Windows installers (optional)
+        if: inputs.build_installers == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: miruform-windows-installers
+          path: dist/*.exe
+          retention-days: 7

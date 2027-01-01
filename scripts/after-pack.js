@@ -11,8 +11,8 @@ const path = require('path');
  * "Damaged and can't be opened" error.
  */
 async function afterPack(context) {
-  if (context.electronPlatformName !== 'darwin' && process.platform !== 'darwin') {
-    console.log('[afterPack] Skipping macOS code signing: non-darwin target');
+  if (context.electronPlatformName !== 'darwin' || process.platform !== 'darwin') {
+    console.log(`[afterPack] Skipping macOS code signing (target: ${context.electronPlatformName}, host: ${process.platform})`);
     return;
   }
 
