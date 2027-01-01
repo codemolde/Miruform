@@ -681,4 +681,929 @@ test('Extension Host Test Suite', async (t) => {
     clearLoadedMainExtensions();
     setMainWindow(null);
   });
+
+  // =========================================================================
+  // REQUIREMENT 9: Install / Reload / Delete API lifecycle (isolated USER_DATA_DIR)
+  // =========================================================================
+  await t.test('9. Add-ons install, update, reload, zip import, Electron trust gate, rollback, and delete APIs', async () => {
+    const isolatedUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'miruform-addon-api-'));
+    const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'miruform-addon-src-'));
+    const prevUserData = process.env.USER_DATA_DIR;
+    const prevRuntime = process.env.APP_RUNTIME;
+    const serverModulePath = require.resolve('../server.js');
+    const cachedOriginal = require.cache[serverModulePath];
+
+    let isoServer = null;
+    let isoPort = null;
+    let isoMod = null;
+
+    function buildStoredZipBuffer(entries) {
+      const localParts = [];
+      const cdParts = [];
+      let offset = 0;
+
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, 'utf8');
+        const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
+
+        const lfh = Buffer.alloc(30);
+        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt16LE(20, 4);
+        lfh.writeUInt16LE(0, 6);
+        lfh.writeUInt16LE(0, 8); // method 0 (stored)
+        lfh.writeUInt16LE(0, 10);
+        lfh.writeUInt16LE(0, 12);
+        lfh.writeUInt32LE(0, 14);
+        lfh.writeUInt32LE(dataBuf.length, 18);
+        lfh.writeUInt32LE(dataBuf.length, 22);
+        lfh.writeUInt16LE(nameBuf.length, 26);
+        lfh.writeUInt16LE(0, 28);
+
+        localParts.push(lfh, nameBuf, dataBuf);
+
+        const cdh = Buffer.alloc(46);
+        cdh.writeUInt32LE(0x02014b50, 0);
+        cdh.writeUInt16LE(20, 4);
+        cdh.writeUInt16LE(20, 6);
+        cdh.writeUInt16LE(0, 8);
+        cdh.writeUInt16LE(0, 10);
+        cdh.writeUInt16LE(0, 12);
+        cdh.writeUInt16LE(0, 14);
+        cdh.writeUInt32LE(0, 16);
+        cdh.writeUInt32LE(dataBuf.length, 20);
+        cdh.writeUInt32LE(dataBuf.length, 24);
+        cdh.writeUInt16LE(nameBuf.length, 28);
+        cdh.writeUInt16LE(0, 30);
+        cdh.writeUInt16LE(0, 32);
+        cdh.writeUInt16LE(0, 34);
+        cdh.writeUInt16LE(0, 36);
+        cdh.writeUInt32LE(0, 38);
+        cdh.writeUInt32LE(offset, 42);
+
+        cdParts.push(cdh, nameBuf);
+        offset += lfh.length + nameBuf.length + dataBuf.length;
+      }
+
+      const cdBuf = Buffer.concat(cdParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(0, 4);
+      eocd.writeUInt16LE(0, 6);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      eocd.writeUInt16LE(0, 20);
+
+      return Buffer.concat([...localParts, cdBuf, eocd]);
+    }
+
+    try {
+      delete process.env.APP_RUNTIME;
+      process.env.USER_DATA_DIR = isolatedUserData;
+      delete require.cache[serverModulePath];
+      isoMod = require('../server.js');
+      const started = await isoMod.startServer(0);
+      isoServer = started.server;
+      isoPort = started.port;
+
+      const jsonHeaders = {
+        host: `127.0.0.1:${isoPort}`,
+        'content-type': 'application/json'
+      };
+
+      // A. Prepare v1 folder add-on
+      const addonSrc = path.join(sourceRoot, 'sample-addon');
+      fs.mkdirSync(addonSrc, { recursive: true });
+      fs.writeFileSync(path.join(addonSrc, 'manifest.json'), JSON.stringify({
+        id: 'sample-addon',
+        name: 'Sample Addon',
+        version: '1.0.0',
+        clientEntry: 'client.js',
+        serverEntry: 'server.js'
+      }));
+      fs.writeFileSync(path.join(addonSrc, 'client.js'), 'window.__sampleVersion = "1.0.0";');
+      fs.writeFileSync(path.join(addonSrc, 'server.js'), `
+        module.exports = {
+          registerFeature: (api) => {
+            api.registerRoute('GET', '/version', (req, res) => res.json({ version: '1.0.0' }));
+          }
+        };
+      `);
+
+      // B. Electron runtime rejects untrusted folderPath until picked/trusted
+      process.env.APP_RUNTIME = 'electron';
+      const resBlocked = await makeRequest(isoPort, {
+        path: '/api/extensions/install',
+        method: 'POST',
+        headers: jsonHeaders,
+        body: { folderPath: addonSrc, overwrite: true }
+      });
+      assert.equal(resBlocked.statusCode, 403);
+
+      isoMod.registerTrustedFolder(addonSrc);
+      const resInstallV1 = await makeRequest(isoPort, {
+        path: '/api/extensions/install',
+        method: 'POST',
+        headers: jsonHeaders,
+        body: { folderPath: addonSrc, overwrite: true }
+      });
+      assert.equal(resInstallV1.statusCode, 200);
+      const v1Data = JSON.parse(resInstallV1.body);
+      assert.equal(v1Data.success, true);
+      assert.equal(v1Data.extension.id, 'sample-addon');
+      assert.equal(v1Data.extension.removable, true);
+
+      const resVer1 = await makeRequest(isoPort, {
+        path: '/api/ext/sample-addon/version',
+        headers: { host: `127.0.0.1:${isoPort}` }
+      });
+      assert.equal(resVer1.statusCode, 200);
+      assert.deepEqual(JSON.parse(resVer1.body), { version: '1.0.0' });
+
+      // C. Updating replaces server route handler (old route removed cleanly)
+      fs.writeFileSync(path.join(addonSrc, 'manifest.json'), JSON.stringify({
+        id: 'sample-addon',
+        name: 'Sample Addon',
+        version: '2.0.0',
+        clientEntry: 'client.js',
+        serverEntry: 'server.js'
+      }));
+      fs.writeFileSync(path.join(addonSrc, 'server.js'), `
+        module.exports = {
+          registerFeature: (api) => {
+            api.registerRoute('GET', '/version', (req, res) => res.json({ version: '2.0.0' }));
+          }
+        };
+      `);
+      const resInstallV2 = await makeRequest(isoPort, {
+        path: '/api/extensions/install',
+        method: 'POST',
+        headers: jsonHeaders,
+        body: { folderPath: addonSrc, overwrite: true }
+      });
+      assert.equal(resInstallV2.statusCode, 200);
+      const resVer2 = await makeRequest(isoPort, {
+        path: '/api/ext/sample-addon/version',
+        headers: { host: `127.0.0.1:${isoPort}` }
+      });
+      assert.equal(resVer2.statusCode, 200);
+      assert.deepEqual(JSON.parse(resVer2.body), { version: '2.0.0' });
+
+      // D. Failed update rolls back to previous working version
+      fs.writeFileSync(path.join(addonSrc, 'manifest.json'), JSON.stringify({
+        id: 'sample-addon',
+        name: 'Sample Addon',
+        version: '3.0.0',
+        serverEntry: 'server.js'
+      }));
+      fs.writeFileSync(path.join(addonSrc, 'server.js'), `
+        module.exports = {
+          registerFeature: () => { throw new Error('broken update'); }
+        };
+      `);
+      const resFailedUpdate = await makeRequest(isoPort, {
+        path: '/api/extensions/install',
+        method: 'POST',
+        headers: jsonHeaders,
+        body: { folderPath: addonSrc, overwrite: true }
+      });
+      assert.equal(resFailedUpdate.statusCode, 500);
+      const resAfterRollback = await makeRequest(isoPort, {
+        path: '/api/ext/sample-addon/version',
+        headers: { host: `127.0.0.1:${isoPort}` }
+      });
+      assert.equal(resAfterRollback.statusCode, 200);
+      assert.deepEqual(JSON.parse(resAfterRollback.body), { version: '2.0.0' });
+
+      // E. Invalid zip returns 400; valid zip with empty MIME data URI installs cleanly
+      const resBadZip = await makeRequest(isoPort, {
+        path: '/api/extensions/install',
+        method: 'POST',
+        headers: jsonHeaders,
+        body: { zipBase64: 'data:;base64,' + Buffer.from('not a zip file at all!').toString('base64') }
+      });
+      assert.equal(resBadZip.statusCode, 400);
+
+      const zipBuf = buildStoredZipBuffer([
+        {
+          name: 'zip-addon/manifest.json',
+          data: JSON.stringify({ id: 'zip-addon', name: 'Zip Addon', version: '1.2.3', clientEntry: 'client.js' })
+        },
+        {
+          name: 'zip-addon/client.js',
+          data: 'window.__zipAddonLoaded = true;'
+        }
+      ]);
+      const resZipInstall = await makeRequest(isoPort, {
+        path: '/api/extensions/install',
+        method: 'POST',
+        headers: jsonHeaders,
+        body: { zipBase64: 'data:;base64,' + zipBuf.toString('base64'), overwrite: true }
+      });
+      assert.equal(resZipInstall.statusCode, 200);
+      const zipData = JSON.parse(resZipInstall.body);
+      assert.equal(zipData.extension.id, 'zip-addon');
+
+      // Verify no temp upload/extract/backup dirs remain
+      const extEntries = fs.readdirSync(path.join(isolatedUserData, 'extensions'));
+      assert.equal(extEntries.some(n => n.startsWith('._')), false, `Unexpected temp entries: ${extEntries.join(', ')}`);
+
+      // F. Reload & Delete remove extension and unregister its route
+      const resReload = await makeRequest(isoPort, {
+        path: '/api/extensions/reload',
+        method: 'POST',
+        headers: jsonHeaders
+      });
+      assert.equal(resReload.statusCode, 200);
+      const reloadedList = JSON.parse(resReload.body).extensions;
+      assert.ok(reloadedList.some(e => e.id === 'sample-addon'));
+      assert.ok(reloadedList.some(e => e.id === 'zip-addon'));
+
+      const resDelBad = await makeRequest(isoPort, {
+        path: '/api/extensions/bad_id!',
+        method: 'DELETE',
+        headers: { host: `127.0.0.1:${isoPort}` }
+      });
+      assert.equal(resDelBad.statusCode, 400);
+
+      const resDel = await makeRequest(isoPort, {
+        path: '/api/extensions/sample-addon',
+        method: 'DELETE',
+        headers: { host: `127.0.0.1:${isoPort}` }
+      });
+      assert.equal(resDel.statusCode, 200);
+      const resGone = await makeRequest(isoPort, {
+        path: '/api/ext/sample-addon/version',
+        headers: { host: `127.0.0.1:${isoPort}` }
+      });
+      assert.equal(resGone.statusCode, 404, 'Removed extension route returns 404');
+    } finally {
+      if (isoMod && isoMod.clearLoadedExtensions) isoMod.clearLoadedExtensions();
+      if (isoServer && isoServer.close) {
+        await new Promise(resolve => isoServer.close(resolve));
+      }
+      if (cachedOriginal) require.cache[serverModulePath] = cachedOriginal;
+      else delete require.cache[serverModulePath];
+
+      if (prevUserData === undefined) delete process.env.USER_DATA_DIR;
+      else process.env.USER_DATA_DIR = prevUserData;
+      if (prevRuntime === undefined) delete process.env.APP_RUNTIME;
+      else process.env.APP_RUNTIME = prevRuntime;
+
+      try { fs.rmSync(isolatedUserData, { recursive: true, force: true }); } catch (e) {}
+      try { fs.rmSync(sourceRoot, { recursive: true, force: true }); } catch (e) {}
+    }
+  });
+
+  // =========================================================================
+  // REQUIREMENT 10: Add-ons button & modal frontend event wiring
+  // =========================================================================
+  await t.test('10. Add-ons button, modal interactions, Electron/web folder picking, reload, remove, and CSS', async () => {
+    // Verify required DOM IDs exist in index.html
+    for (const id of [
+      'btn-open-addons', 'modal-addons', 'btn-close-addons', 'btn-close-addons-x',
+      'btn-add-addon-folder', 'btn-add-addon-zip', 'addon-zip-input',
+      'btn-reload-addons', 'input-addon-folder-path', 'btn-install-addon-path',
+      'addons-status-msg', 'addons-count-badge', 'addons-list'
+    ]) {
+      assert.ok(indexHtmlCode.includes(`id="${id}"`), `index.html contains #${id}`);
+    }
+
+    // Verify CSS styling and folder-browser layering above #modal-addons
+    assert.ok(styleCssCode.includes('.addons-modal'));
+    assert.ok(styleCssCode.includes('.addon-card'));
+    assert.ok(styleCssCode.includes('#modal-folder-browser'));
+    const extCssSection = styleCssCode.slice(styleCssCode.indexOf('Extension Host Styling'));
+    assert.equal(extCssSection.includes('@keyframes'), false, 'Zero continuous keyframes after Extension Host Styling');
+
+    // Setup DOM with Add-ons elements and stubbed fetch
+    const { context, elements, mockDocument, mockWindow } = setupTestDOM();
+    const { UI, ExtensionHost } = context.window;
+
+    function addEl(id, tag = 'div') {
+      const el = mockDocument.createElement(tag);
+      el.id = id;
+      elements.set(id, el);
+      return el;
+    }
+
+    const modalAddons = addEl('modal-addons');
+    modalAddons.classList.add('hidden');
+    const modalFolderBrowser = addEl('modal-folder-browser');
+    modalFolderBrowser.classList.add('hidden');
+    addEl('btn-open-addons', 'button');
+    addEl('btn-close-addons', 'button');
+    addEl('btn-close-addons-x', 'button');
+    addEl('btn-add-addon-folder', 'button');
+    addEl('btn-add-addon-zip', 'button');
+    const zipInput = addEl('addon-zip-input', 'input');
+    addEl('btn-reload-addons', 'button');
+    const pathInput = addEl('input-addon-folder-path', 'input');
+    addEl('btn-install-addon-path', 'button');
+    const statusMsg = addEl('addons-status-msg');
+    statusMsg.classList.add('hidden');
+    const countBadge = addEl('addons-count-badge', 'span');
+    const addonsList = addEl('addons-list');
+
+    // Ensure bindEvents() only attaches to IDs that actually exist, stubbing unrelated layout controls
+    const origGetById = mockDocument.getElementById.bind(mockDocument);
+    mockDocument.getElementById = (id) => {
+      const existing = origGetById(id);
+      if (existing) return existing;
+      const stub = addEl(id, 'button');
+      stub.focus = () => {};
+      return stub;
+    };
+    UI.bindWallpaperEvents = () => {};
+    UI.bindBackupEvents = () => {};
+    UI.bindFullscreenEvents = () => {};
+    UI.bindSideDockEdgeAutoReveal = () => {};
+    UI.syncSessionStateToElectron = () => {};
+    UI.setupGlobalShortcuts = () => {};
+    UI.showToast = () => {};
+    UI.browseTo = async () => {};
+
+    let installedList = [
+      { id: 'my-addon', name: '<img src=x>My Addon', version: '1.0.0', hasClient: true, hasServer: false, hasMain: false, removable: true }
+    ];
+
+    // Provide querySelectorAll('.btn-remove-addon' / '.btn-toggle-addon') support on addonsList,
+    // recreating fresh listener-free buttons on each innerHTML render just like a real DOM
+    let removeBtn = null;
+    let toggleBtn = null;
+    function rebuildMockRowButtons() {
+      removeBtn = addEl('mock-remove-btn', 'button');
+      removeBtn.dataset.extId = 'my-addon';
+      removeBtn.dataset.extName = '<img src=x>My Addon';
+      toggleBtn = addEl('mock-toggle-btn', 'button');
+      toggleBtn.dataset.extId = 'my-addon';
+      toggleBtn.dataset.extName = '<img src=x>My Addon';
+      toggleBtn.dataset.enabled = (installedList[0] && installedList[0].enabled === false) ? 'false' : 'true';
+    }
+    rebuildMockRowButtons();
+    const origInnerDesc = Object.getOwnPropertyDescriptor(addonsList, 'innerHTML');
+    Object.defineProperty(addonsList, 'innerHTML', {
+      get() { return origInnerDesc.get.call(addonsList); },
+      set(v) {
+        origInnerDesc.set.call(addonsList, v);
+        rebuildMockRowButtons();
+      }
+    });
+    addonsList.querySelectorAll = (sel) => {
+      if (installedList.length === 0) return [];
+      if (sel === '.btn-remove-addon') return [removeBtn];
+      if (sel === '.btn-toggle-addon') return [toggleBtn];
+      return [];
+    };
+    const fetchCalls = [];
+    context.fetch = async (url, opts = {}) => {
+      fetchCalls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+      if (url === '/api/extensions' && (!opts.method || opts.method === 'GET')) {
+        return { ok: true, status: 200, json: async () => installedList };
+      }
+      if (url === '/api/extensions/install' && opts.method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            extension: installedList[0],
+            requiresRestartForMain: false
+          })
+        };
+      }
+      if (url === '/api/extensions/reload' && opts.method === 'POST') {
+        return { ok: true, status: 200, json: async () => ({ success: true, extensions: installedList }) };
+      }
+      if (url === '/api/extensions/my-addon/enabled' && opts.method === 'POST') {
+        const nextEnabled = Boolean(opts.body && JSON.parse(opts.body).enabled);
+        installedList = installedList.map(item => item.id === 'my-addon' ? { ...item, enabled: nextEnabled } : item);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, id: 'my-addon', enabled: nextEnabled, extension: installedList[0], requiresRestartForMain: false })
+        };
+      }
+      if (url === '/api/extensions/my-addon' && opts.method === 'DELETE') {
+        installedList = [];
+        return { ok: true, status: 200, json: async () => ({ success: true, removed: 'my-addon' }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+    };
+
+    const reloadCalls = [];
+    ExtensionHost.loadClientExtensions = async (opts) => { reloadCalls.push(opts); };
+    mockWindow.confirm = () => true;
+    context.confirm = () => true;
+
+    // Bind events (must succeed and wire Add-ons button)
+    UI.bindEvents();
+    mockDocument.getElementById = origGetById;
+
+    // A. Clicking Add-ons button opens modal and fetches/escapes list
+    elements.get('btn-open-addons').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(modalAddons.classList.contains('hidden'), false, 'Add-ons modal opened');
+    assert.equal(countBadge.textContent, '1');
+    assert.ok(addonsList.innerHTML.includes('&lt;img src=x&gt;My Addon'), 'Escapes extension name');
+    assert.equal(addonsList.innerHTML.includes('<img src=x>'), false, 'No unescaped HTML injection');
+
+    // B. Clicking Install / Update with empty path shows error without calling fetch
+    const beforeEmptyCount = fetchCalls.length;
+    pathInput.value = '   ';
+    elements.get('btn-install-addon-path').click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fetchCalls.length, beforeEmptyCount);
+    assert.ok(statusMsg.classList.contains('is-error'));
+
+    // C. Clicking Add Add-on (Folder) in Electron mode picks folder, installs, hot-loads client
+    mockWindow.electronAPI = {
+      pickDirectory: async () => ({ canceled: false, path: '/tmp/my-addon' })
+    };
+    elements.get('btn-add-addon-folder').click();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(pathInput.value, '/tmp/my-addon');
+    assert.ok(fetchCalls.some(c => c.url === '/api/extensions/install' && c.body.folderPath === '/tmp/my-addon'));
+    assert.ok(reloadCalls.some(c => c && c.onlyId === 'my-addon' && c.forceReload === true));
+    assert.ok(statusMsg.classList.contains('is-success'));
+
+    // D. Clicking Add Add-on (Folder) in web mode opens folder browser targeting addon input
+    delete mockWindow.electronAPI;
+    elements.get('btn-add-addon-folder').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(modalFolderBrowser.classList.contains('hidden'), false);
+    assert.equal(UI.folderBrowserTargetInputId, 'input-addon-folder-path');
+    UI.handleKeyboard({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(modalFolderBrowser.classList.contains('hidden'), true, 'Escape closes folder browser');
+    assert.equal(modalAddons.classList.contains('hidden'), false, 'Parent Add-ons modal stays open');
+    assert.equal(UI.folderBrowserTargetInputId, null, 'Clears target input id on close');
+
+    // E. Reload All button triggers POST /api/extensions/reload and forceReload
+    elements.get('btn-reload-addons').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(fetchCalls.some(c => c.url === '/api/extensions/reload' && c.method === 'POST'));
+    assert.ok(reloadCalls.some(c => c && c.forceReload === true && !c.onlyId));
+
+    // F. Import .zip button triggers hidden file input click
+    let zipClicked = false;
+    zipInput.value = 'old.zip';
+    zipInput.click = () => { zipClicked = true; };
+    elements.get('btn-add-addon-zip').click();
+    assert.equal(zipClicked, true);
+    assert.equal(zipInput.value, '');
+
+    // F2. Toggle button disables then re-enables the add-on via POST /api/extensions/:id/enabled
+    const unloadCalls = [];
+    const origUnload = ExtensionHost.unloadExtension;
+    ExtensionHost.unloadExtension = (id) => { unloadCalls.push(id); };
+    toggleBtn.dataset.enabled = 'true';
+    toggleBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(fetchCalls.some(c => c.url === '/api/extensions/my-addon/enabled' && c.body && c.body.enabled === false));
+    assert.deepEqual(unloadCalls, ['my-addon']);
+
+    const reloadCountBeforeEnable = reloadCalls.length;
+    toggleBtn.dataset.enabled = 'false';
+    toggleBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(fetchCalls.some(c => c.url === '/api/extensions/my-addon/enabled' && c.body && c.body.enabled === true));
+    assert.equal(reloadCalls.length, reloadCountBeforeEnable + 1);
+    ExtensionHost.unloadExtension = origUnload;
+
+    // G. Remove button calls DELETE and updates list
+    removeBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(fetchCalls.some(c => c.url === '/api/extensions/my-addon' && c.method === 'DELETE'));
+    assert.equal(countBadge.textContent, '0');
+
+    // H. Close button hides modal
+    elements.get('btn-close-addons').click();
+    assert.equal(modalAddons.classList.contains('hidden'), true);
+  });
+
+  await t.test('11. preload.js exposes invokeExtension with strict extId/channel validation and namespacing', async () => {
+    const preloadCode = fs.readFileSync(path.join(__dirname, '../preload.js'), 'utf8');
+    let exposedApi = null;
+    const invokeCalls = [];
+    const mockElectron = {
+      contextBridge: {
+        exposeInMainWorld: (name, api) => {
+          if (name === 'electronAPI') exposedApi = api;
+        }
+      },
+      ipcRenderer: {
+        invoke: async (channel, ...args) => {
+          invokeCalls.push({ channel, args });
+          return { ok: true, channel, args };
+        },
+        on: () => {},
+        removeListener: () => {},
+        send: () => {}
+      }
+    };
+    const sandbox = {
+      require: (mod) => {
+        if (mod === 'electron') return mockElectron;
+        throw new Error(`Unexpected require: ${mod}`);
+      },
+      module: { exports: {} },
+      exports: {}
+    };
+    vm.runInNewContext(preloadCode, sandbox);
+    assert.ok(exposedApi && typeof exposedApi.invokeExtension === 'function', 'invokeExtension is exposed');
+
+    const res = await exposedApi.invokeExtension('my-addon', 'ping:status', { count: 2 });
+    assert.equal(res.channel, 'ext:my-addon:ping:status');
+    assert.deepEqual(res.args, [{ count: 2 }]);
+    assert.equal(invokeCalls.length, 1);
+
+    await assert.rejects(() => exposedApi.invokeExtension('../evil', 'ping'), /Invalid extension ID/);
+    await assert.rejects(() => exposedApi.invokeExtension('my-addon', 'bad channel!'), /Invalid extension IPC channel/);
+  });
+
+  await t.test('12. loadMainExtensions skips extensions marked disabled in state.json', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'miruform-main-disabled-'));
+    try {
+      const extRoot = path.join(tmpRoot, 'extensions');
+      const enabledDir = path.join(extRoot, 'main-enabled');
+      const disabledDir = path.join(extRoot, 'main-disabled');
+      const hiddenDir = path.join(extRoot, '.hidden-main');
+      fs.mkdirSync(enabledDir, { recursive: true });
+      fs.mkdirSync(disabledDir, { recursive: true });
+      fs.mkdirSync(hiddenDir, { recursive: true });
+
+      fs.writeFileSync(path.join(enabledDir, 'manifest.json'), JSON.stringify({
+        id: 'main-enabled', name: 'Main Enabled', version: '1.0.0', mainEntry: 'main.js'
+      }));
+      fs.writeFileSync(path.join(enabledDir, 'main.js'), 'module.exports = { registerMainFeature(api) { api.registerIpc("ping", () => "pong"); } };');
+
+      fs.writeFileSync(path.join(disabledDir, 'manifest.json'), JSON.stringify({
+        id: 'main-disabled', name: 'Main Disabled', version: '1.0.0', mainEntry: 'main.js'
+      }));
+      fs.writeFileSync(path.join(disabledDir, 'main.js'), 'module.exports = { registerMainFeature(api) { api.registerIpc("ping", () => "should-not-load"); } };');
+
+      fs.writeFileSync(path.join(hiddenDir, 'manifest.json'), JSON.stringify({
+        id: 'hidden-main', name: 'Hidden Main', version: '1.0.0', mainEntry: 'main.js'
+      }));
+      fs.writeFileSync(path.join(hiddenDir, 'main.js'), 'module.exports = { registerMainFeature(api) { api.registerIpc("ping", () => "should-not-load"); } };');
+
+      fs.writeFileSync(path.join(extRoot, 'state.json'), JSON.stringify({
+        disabled: ['main-disabled'],
+        settings: {}
+      }));
+
+      clearLoadedMainExtensions();
+      const registeredChannels = [];
+      loadMainExtensions({
+        userDataDir: tmpRoot,
+        searchDirs: [extRoot],
+        ipcMain: { handle: (ch) => registeredChannels.push(ch) }
+      });
+
+      assert.equal(loadedMainExtensions.has('main-enabled'), true);
+      assert.equal(loadedMainExtensions.has('main-disabled'), false);
+      assert.equal(loadedMainExtensions.has('hidden-main'), false);
+      assert.ok(registeredChannels.includes('ext:main-enabled:ping'));
+      assert.equal(registeredChannels.includes('ext:main-disabled:ping'), false);
+      assert.equal(registeredChannels.includes('ext:hidden-main:ping'), false);
+    } finally {
+      clearLoadedMainExtensions();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('13. server.js supports enable/disable toggle, revocable allowedFolders, and persisted settings', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'miruform-state-ext-'));
+    const isolatedUserData = path.join(tmpBase, 'userdata');
+    const allowedDir = path.join(tmpBase, 'assets');
+    const extDir = path.join(tmpBase, 'toggle-ext');
+    const nestedFixtureDir = path.join(extDir, 'nested-fixture');
+    fs.mkdirSync(isolatedUserData, { recursive: true });
+    fs.mkdirSync(allowedDir, { recursive: true });
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.mkdirSync(nestedFixtureDir, { recursive: true });
+
+    fs.writeFileSync(path.join(extDir, 'manifest.json'), JSON.stringify({
+      id: 'toggle-ext',
+      name: 'Toggle Ext',
+      version: '1.0.0',
+      clientEntry: 'client.js',
+      serverEntry: 'server.js'
+    }));
+    fs.writeFileSync(path.join(extDir, 'client.js'), 'StudioExtensions.registerFeature(() => {});');
+    fs.writeFileSync(path.join(extDir, 'server.js'), `
+      module.exports = {
+        registerFeature(api) {
+          api.registerAllowedFolder(${JSON.stringify(allowedDir)});
+          api.registerRoute('GET', '/status', (req, res) => {
+            res.json({ ok: true, mode: api.getSetting('mode', 'default') });
+          });
+        }
+      };
+    `);
+    fs.writeFileSync(path.join(nestedFixtureDir, 'manifest.json'), JSON.stringify({
+      id: 'nested-fixture',
+      name: 'Nested Fixture',
+      version: '1.0.0'
+    }));
+
+    const prevUserData = process.env.USER_DATA_DIR;
+    const serverModulePath = require.resolve('../server.js');
+    const cachedOriginal = require.cache[serverModulePath];
+    let isoMod = null;
+    let started = null;
+    let port = null;
+
+    try {
+      process.env.USER_DATA_DIR = isolatedUserData;
+      delete require.cache[serverModulePath];
+      isoMod = require('../server.js');
+      started = await isoMod.startServer(0);
+      port = started.port;
+      const realAllowedDir = fs.realpathSync(allowedDir);
+
+      isoMod.clearLoadedExtensions();
+      isoMod.loadExtensions({ exactDirs: [extDir] });
+
+      // Initially enabled: allowed folder registered, client.js served, route active
+      assert.equal(isoMod.extensionAllowedFolders.has(realAllowedDir), true);
+      const clientOk = await makeRequest(port, { path: '/api/ext/toggle-ext/client.js' });
+      assert.equal(clientOk.statusCode, 200);
+      const routeOk = await makeRequest(port, { path: '/api/ext/toggle-ext/status' });
+      assert.equal(routeOk.statusCode, 200);
+      assert.equal(JSON.parse(routeOk.body).mode, 'default');
+
+      // Reserved setting keys are rejected with 400
+      for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+        const badRes = await makeRequest(port, {
+          path: '/api/extensions/toggle-ext/settings',
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: badKey, value: 'polluted' })
+        });
+        assert.equal(badRes.statusCode, 400, `Rejected reserved key ${badKey}`);
+      }
+      const badPatchRes = await makeRequest(port, {
+        path: '/api/extensions/toggle-ext/settings',
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"settings":{"__proto__":{"polluted":true}}}'
+      });
+      assert.equal(badPatchRes.statusCode, 400, 'Rejected reserved key in settings patch');
+
+      // Persist settings via PUT and read back via GET and server route
+      const putRes = await makeRequest(port, {
+        path: '/api/extensions/toggle-ext/settings',
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'mode', value: 'atelier' })
+      });
+      assert.equal(putRes.statusCode, 200);
+      assert.equal(JSON.parse(putRes.body).settings.mode, 'atelier');
+
+      const getRes = await makeRequest(port, { path: '/api/extensions/toggle-ext/settings' });
+      assert.equal(getRes.statusCode, 200);
+      assert.equal(JSON.parse(getRes.body).settings.mode, 'atelier');
+
+      const routeUpdated = await makeRequest(port, { path: '/api/ext/toggle-ext/status' });
+      assert.equal(JSON.parse(routeUpdated.body).mode, 'atelier');
+
+      // Disable extension: route removed, client.js 404, allowed folder revoked, nested fixture NOT discovered
+      const disableRes = await makeRequest(port, {
+        path: '/api/extensions/toggle-ext/enabled',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false })
+      });
+      assert.equal(disableRes.statusCode, 200);
+      assert.equal(JSON.parse(disableRes.body).enabled, false);
+      assert.equal(isoMod.extensionAllowedFolders.has(realAllowedDir), false, 'Allowed folder revoked when disabled');
+      assert.equal(isoMod.loadedExtensions.has('nested-fixture'), false, 'Nested subdirectory manifest was not discovered');
+
+      const clientDisabled = await makeRequest(port, { path: '/api/ext/toggle-ext/client.js' });
+      assert.equal(clientDisabled.statusCode, 404, 'Disabled extension client.js returns 404');
+
+      const listDisabled = await makeRequest(port, { path: '/api/extensions' });
+      const foundDisabled = JSON.parse(listDisabled.body).find(e => e.id === 'toggle-ext');
+      assert.ok(foundDisabled);
+      assert.equal(foundDisabled.enabled, false);
+
+      // Re-enable extension: route, client.js, and allowed folder restored
+      const enableRes = await makeRequest(port, {
+        path: '/api/extensions/toggle-ext/enabled',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true })
+      });
+      assert.equal(enableRes.statusCode, 200);
+      assert.equal(JSON.parse(enableRes.body).enabled, true);
+      assert.equal(isoMod.extensionAllowedFolders.has(realAllowedDir), true, 'Allowed folder restored when re-enabled');
+      assert.equal(isoMod.loadedExtensions.has('nested-fixture'), false);
+
+      const clientReenabled = await makeRequest(port, { path: '/api/ext/toggle-ext/client.js' });
+      assert.equal(clientReenabled.statusCode, 200);
+    } finally {
+      if (isoMod && isoMod.clearLoadedExtensions) isoMod.clearLoadedExtensions();
+      if (started && started.server && started.server.close) {
+        await new Promise(resolve => started.server.close(resolve));
+      }
+      if (cachedOriginal) require.cache[serverModulePath] = cachedOriginal;
+      else delete require.cache[serverModulePath];
+      if (prevUserData === undefined) delete process.env.USER_DATA_DIR;
+      else process.env.USER_DATA_DIR = prevUserData;
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('14. ExtensionHost supports dock categories, lifecycle events, stage picker, invokeMain, and clean unload', async () => {
+    const elementsById = new Map();
+    const makeEl = (tag, id = '') => {
+      const classes = new Set();
+      const listeners = {};
+      const el = {
+        tagName: tag.toUpperCase(),
+        id,
+        className: '',
+        dataset: {},
+        style: {},
+        children: [],
+        parentNode: null,
+        innerHTML: '',
+        textContent: '',
+        classList: {
+          add: (...c) => c.forEach(x => classes.add(x)),
+          remove: (...c) => c.forEach(x => classes.delete(x)),
+          toggle: (c) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: () => {},
+        addEventListener: (ev, fn) => {
+          if (!listeners[ev]) listeners[ev] = [];
+          listeners[ev].push(fn);
+        },
+        click: () => (listeners.click || []).forEach(fn => fn({})),
+        appendChild: (child) => {
+          child.parentNode = el;
+          el.children.push(child);
+          if (child.id) elementsById.set(child.id, child);
+          return child;
+        },
+        removeChild: (child) => {
+          const idx = el.children.indexOf(child);
+          if (idx >= 0) el.children.splice(idx, 1);
+          child.parentNode = null;
+          if (child.id) elementsById.delete(child.id);
+        },
+        querySelector: (sel) => {
+          if (sel === '.dock-group-grid') return el.children.find(c => c.className.includes('dock-group-grid')) || null;
+          if (sel === '#ext-toolbar-grid') return el.children.find(c => c.id === 'ext-toolbar-grid') || null;
+          if (sel === '.ext-panel-body') return el.children.find(c => c.className.includes('ext-panel-body')) || null;
+          return null;
+        }
+      };
+      if (id) elementsById.set(id, el);
+      return el;
+    };
+
+    const dockTools = makeEl('div', 'dock-tools-container');
+    const tonalGroup = makeEl('div', 'group-cat-tonal');
+    const tonalGrid = makeEl('div');
+    tonalGrid.className = 'dock-group-grid';
+    tonalGroup.appendChild(tonalGrid);
+    dockTools.appendChild(tonalGroup);
+
+    const imageStage = makeEl('div', 'image-stage');
+    const imageFrame = makeEl('div', 'image-frame');
+    imageStage.appendChild(imageFrame);
+    const body = makeEl('body');
+
+    const mockDocument = {
+      body,
+      head: makeEl('head'),
+      currentScript: { dataset: { extensionId: 'demo-ext' } },
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elementsById.get(id) || null,
+      querySelector: (sel) => {
+        if (sel === '.ext-toolbar-slot') return elementsById.get('group-cat-extensions') || null;
+        if (sel === '.ext-stage-host') return elementsById.get('ext-stage-host') || null;
+        return null;
+      },
+      querySelectorAll: () => []
+    };
+
+    const ipcInvoked = [];
+    const mockWindow = {
+      electronAPI: {
+        invokeExtension: async (extId, ch, ...args) => {
+          ipcInvoked.push({ extId, ch, args });
+          return 'ipc-ok';
+        }
+      }
+    };
+
+    const extHostCode = fs.readFileSync(path.join(__dirname, '../public/js/extensions/extension-host.js'), 'utf8');
+    const sandbox = {
+      window: mockWindow,
+      document: mockDocument,
+      console,
+      _escapeHtml: (s) => String(s),
+      module: { exports: {} }
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(extHostCode, sandbox);
+    const { ExtensionHost, StudioExtensions } = sandbox.module.exports;
+
+    const eventsSeen = [];
+    let unloadCount = 0;
+    let shortcutCount = 0;
+    let stageExited = false;
+    let scopedApiRef = null;
+
+    StudioExtensions.registerFeature((api) => {
+      scopedApiRef = api;
+      api.registerToolbarAction({ id: 'tonal-tool', label: 'Tonal Tool', category: 'tonal', onClick: () => {} });
+      api.registerPanel({ id: 'demo-panel', title: 'Demo Panel', mount: () => {} });
+      api.registerStageMode({
+        id: 'sculpt-3d',
+        label: '3D Sculpt',
+        onEnter: () => {},
+        onExit: () => { stageExited = true; }
+      });
+      // Register same shortcut twice to verify deduplication
+      api.registerShortcut({ key: 'k', shift: true, handler: () => { shortcutCount++; } });
+      api.registerShortcut({ key: 'k', shift: true, handler: () => { shortcutCount++; } });
+
+      api.onDeckOpen((p) => eventsSeen.push(['deckOpen', p.deckId]));
+      api.onSessionStart((p) => eventsSeen.push(['sessionStart', p.mode]));
+      api.onCardChange((p) => eventsSeen.push(['cardChange', p.image.id]));
+      api.onRate((p) => eventsSeen.push(['rate', p.difficulty]));
+      api.onSessionEnd((p) => eventsSeen.push(['sessionEnd', p.deckId]));
+      api.onUnload(() => { unloadCount++; });
+    });
+
+    // 1. Category mounting
+    assert.equal(tonalGrid.children.length, 1, 'Toolbar action mounted inside #group-cat-tonal .dock-group-grid');
+    assert.equal(tonalGrid.children[0].id, 'btn-ext-tonal-tool');
+
+    // 2. Stage-mode picker UI rendered and interactive
+    const picker = elementsById.get('ext-stage-picker');
+    assert.ok(picker, 'Stage-mode picker rendered');
+    assert.equal(picker.children.length, 2, 'Picker has Reference + 3D Sculpt buttons');
+    picker.children[1].click();
+    assert.equal(scopedApiRef.getActiveStageMode(), 'sculpt-3d');
+    assert.equal(imageFrame.classList.contains('ext-dormant'), true);
+
+    // 3. Shortcut deduplication
+    assert.equal(ExtensionHost.shortcuts.length, 1, 'Duplicate shortcut replaced rather than stacked');
+    ExtensionHost.handleKeyboard({ key: 'k', shiftKey: true, preventDefault() {} });
+    assert.equal(shortcutCount, 1);
+
+    // 4. Lifecycle events
+    ExtensionHost.emit('deckOpen', { deckId: 'd1' });
+    ExtensionHost.emit('sessionStart', { mode: 'review' });
+    ExtensionHost.emit('cardChange', { image: { id: 'img-1' } });
+    ExtensionHost.emit('rate', { difficulty: 'good' });
+    ExtensionHost.emit('sessionEnd', { deckId: 'd1' });
+    assert.deepEqual(eventsSeen, [
+      ['deckOpen', 'd1'],
+      ['sessionStart', 'review'],
+      ['cardChange', 'img-1'],
+      ['rate', 'good'],
+      ['sessionEnd', 'd1']
+    ]);
+
+    // 5. invokeMain IPC bridge
+    const ipcResult = await scopedApiRef.invokeMain('mesh:load', 'head.glb');
+    assert.equal(ipcResult, 'ipc-ok');
+    assert.deepEqual(ipcInvoked, [{ extId: 'demo-ext', ch: 'mesh:load', args: ['head.glb'] }]);
+
+    // 5b. Cross-extension ID collisions do not overwrite or tear down another add-on's resources
+    StudioExtensions.registerFeature('rival-ext', (api) => {
+      api.registerToolbarAction({ id: 'tonal-tool', label: 'Rival Tool', category: 'tonal', onClick: () => {} });
+      api.registerPanel({ id: 'demo-panel', title: 'Rival Panel', mount: () => {} });
+      api.registerStageMode({ id: 'sculpt-3d', label: 'Rival Stage', onEnter: () => {} });
+    });
+    assert.equal(ExtensionHost.toolbarActions.get('tonal-tool').extId, 'demo-ext');
+    assert.equal(ExtensionHost.panels.get('demo-panel').extId, 'demo-ext');
+    assert.equal(ExtensionHost.stageModes.get('sculpt-3d').extId, 'demo-ext');
+    ExtensionHost.unloadExtension('rival-ext');
+    assert.equal(tonalGrid.children.length, 1, 'Unloading rival-ext keeps demo-ext button intact');
+    assert.equal(ExtensionHost.panels.size, 1, 'Unloading rival-ext keeps demo-ext panel intact');
+    assert.equal(ExtensionHost.stageModes.size, 1, 'Unloading rival-ext keeps demo-ext stage mode intact');
+
+    // 6. Clean teardown via unloadExtension
+    ExtensionHost.unloadExtension('demo-ext');
+    assert.equal(unloadCount, 1, 'onUnload callback invoked');
+    assert.equal(stageExited, true, 'Active stage mode exited on unload');
+    assert.equal(tonalGrid.children.length, 0, 'Toolbar button removed from DOM');
+    assert.equal(ExtensionHost.panels.size, 0, 'Panel removed');
+    assert.equal(ExtensionHost.stageModes.size, 0, 'Stage mode removed');
+    assert.equal(elementsById.has('ext-stage-picker'), false, 'Stage picker removed when 0 stage modes remain');
+    assert.equal(ExtensionHost.shortcuts.length, 0, 'Shortcuts removed');
+
+    // Listeners no longer fire after unload
+    ExtensionHost.emit('rate', { difficulty: 'hard' });
+    assert.equal(eventsSeen.length, 5);
+  });
 });

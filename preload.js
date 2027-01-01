@@ -69,6 +69,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => {
       ipcRenderer.removeListener('app:before-quit', listener);
     };
+  },
+  invokeExtension: (extId, channel, ...args) => {
+    if (typeof extId !== 'string' || !/^[a-z0-9-]+$/.test(extId)) {
+      return Promise.reject(new Error('Invalid extension ID'));
+    }
+    if (typeof channel !== 'string' || !/^[a-zA-Z0-9:_-]+$/.test(channel)) {
+      return Promise.reject(new Error('Invalid extension IPC channel'));
+    }
+    return ipcRenderer.invoke(`ext:${extId}:${channel}`, ...args);
   }
 });
 

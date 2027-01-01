@@ -1670,7 +1670,7 @@ function loadMainExtensions(options = {}) {
       }
       const entries = fs.readdirSync(baseDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (entry.isDirectory() && path.basename(entry.name) === entry.name) {
+        if (entry.isDirectory() && !entry.name.startsWith('.') && path.basename(entry.name) === entry.name) {
           const sub = path.join(baseDir, entry.name);
           try {
             const realSub = fs.realpathSync(sub);
@@ -1681,6 +1681,19 @@ function loadMainExtensions(options = {}) {
         }
       }
     } catch (e) { }
+  }
+
+  let disabledSet = new Set();
+  try {
+    const statePath = path.join(extUserDataDir, 'extensions', 'state.json');
+    if (fs.existsSync(statePath)) {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (parsed && Array.isArray(parsed.disabled)) {
+        disabledSet = new Set(parsed.disabled.filter(item => typeof item === 'string'));
+      }
+    }
+  } catch (err) {
+    console.warn('[Extensions] Failed to read extensions state.json for main extensions:', err.message);
   }
 
   for (const extDir of manifestDirs) {
@@ -1703,6 +1716,11 @@ function loadMainExtensions(options = {}) {
       if (typeof id !== 'string' || !/^[a-z0-9-]+$/.test(id) || path.basename(id) !== id) continue;
       if (typeof name !== 'string' || !name.trim()) continue;
       if (typeof version !== 'string' || !version.trim()) continue;
+
+      if (disabledSet.has(id)) {
+        console.log(`[Extensions] Skipping disabled main extension: ${id}`);
+        continue;
+      }
 
       if (!mainEntry || typeof mainEntry !== 'string') continue;
 

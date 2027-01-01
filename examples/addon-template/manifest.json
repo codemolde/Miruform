@@ -1,0 +1,8 @@
+{
+  "id": "addon-template",
+  "name": "Miruform Add-on Template",
+  "version": "1.0.0",
+  "clientEntry": "client.js",
+  "serverEntry": "server.js",
+  "mainEntry": "main.js"
+}

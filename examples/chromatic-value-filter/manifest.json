@@ -1,0 +1,6 @@
+{
+  "id": "chromatic-value-filter",
+  "name": "Chromatic Value Filter",
+  "version": "1.1.0",
+  "clientEntry": "client.js"
+}

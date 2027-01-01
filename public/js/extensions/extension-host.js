@@ -4,84 +4,389 @@ const ExtensionHost = {
   panels: new Map(),
   stageModes: new Map(),
   shortcuts: [],
+  loadedScriptIds: new Set(),
   activeStageModeId: null,
+  eventListeners: new Map(),
+  extensionResources: new Map(),
+  _settingsCache: new Map(),
+  _loadingExtId: null,
 
-  async loadClientExtensions() {
+  _ensureExtRecord(extId) {
+    const key = (typeof extId === 'string' && extId) ? extId : '__anonymous__';
+    if (!this.extensionResources.has(key)) {
+      this.extensionResources.set(key, {
+        toolbarActionIds: new Set(),
+        panelIds: new Set(),
+        stageModeIds: new Set(),
+        unloadCallbacks: new Set()
+      });
+    }
+    return this.extensionResources.get(key);
+  },
+
+  _resolveCurrentExtId(explicitExtId) {
+    if (typeof explicitExtId === 'string' && explicitExtId.trim()) {
+      return explicitExtId.trim();
+    }
+    if (typeof document !== 'undefined' && document.currentScript && document.currentScript.dataset && document.currentScript.dataset.extensionId) {
+      return document.currentScript.dataset.extensionId;
+    }
+    if (typeof this._loadingExtId === 'string' && this._loadingExtId) {
+      return this._loadingExtId;
+    }
+    return '__anonymous__';
+  },
+
+  async loadClientExtensions(options = {}) {
     if (typeof fetch !== 'function') return;
+    const { onlyId = null, forceReload = false } = options || {};
     try {
       const res = await fetch('/api/extensions');
       if (!res.ok) return;
       const extensions = await res.json();
       if (!Array.isArray(extensions)) return;
 
+      const pendingLoads = [];
       for (const ext of extensions) {
-        if (!ext || !ext.hasClient || !ext.id || typeof ext.id !== 'string') continue;
+        if (!ext || !ext.id || typeof ext.id !== 'string') continue;
         if (!/^[a-z0-9-]+$/.test(ext.id)) continue;
+        if (onlyId && ext.id !== onlyId) continue;
+
+        if (ext.enabled === false) {
+          if (this.loadedScriptIds.has(ext.id) || this.extensionResources.has(ext.id)) {
+            this.unloadExtension(ext.id);
+          }
+          continue;
+        }
+
+        if (!ext.hasClient) continue;
+        if (!forceReload && this.loadedScriptIds.has(ext.id)) continue;
 
         try {
+          if (forceReload && (this.loadedScriptIds.has(ext.id) || this.extensionResources.has(ext.id))) {
+            this.unloadExtension(ext.id);
+          } else if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+            const existingScripts = document.querySelectorAll(`script[data-extension-id="${ext.id}"]`);
+            existingScripts.forEach(s => {
+              if (s && s.parentNode && typeof s.parentNode.removeChild === 'function') {
+                s.parentNode.removeChild(s);
+              }
+            });
+          }
+
           const script = document.createElement('script');
-          script.src = `/api/ext/${encodeURIComponent(ext.id)}/client.js`;
+          const cacheBust = forceReload ? `?t=${Date.now()}` : '';
+          script.src = `/api/ext/${encodeURIComponent(ext.id)}/client.js${cacheBust}`;
           script.defer = true;
           script.dataset.extensionId = ext.id;
-          script.addEventListener('error', (e) => {
-            console.warn(`[Extensions] Failed to load client script for '${ext.id}':`, e);
+          const loadPromise = new Promise((resolve) => {
+            if (typeof script.addEventListener !== 'function') {
+              resolve();
+              return;
+            }
+            script.addEventListener('load', () => resolve());
+            script.addEventListener('error', (e) => {
+              this.loadedScriptIds.delete(ext.id);
+              console.warn(`[Extensions] Failed to load client script for '${ext.id}':`, e);
+              resolve();
+            });
           });
           const targetHead = document.head || (document.getElementsByTagName ? document.getElementsByTagName('head')[0] : null) || document.body;
           if (targetHead && typeof targetHead.appendChild === 'function') {
             targetHead.appendChild(script);
+            this.loadedScriptIds.add(ext.id);
+            pendingLoads.push(loadPromise);
           }
         } catch (scriptErr) {
           console.warn(`[Extensions] Error attaching script for '${ext.id}':`, scriptErr);
         }
+      }
+      if (pendingLoads.length > 0 && (onlyId || forceReload)) {
+        await Promise.all(pendingLoads);
       }
     } catch (err) {
       console.warn('[Extensions] Error fetching /api/extensions:', err);
     }
   },
 
-  registerFeature(initFn) {
+  registerFeature(extIdOrFn, maybeFn) {
+    let explicitExtId = null;
+    let initFn = extIdOrFn;
+    if (typeof extIdOrFn === 'string' && typeof maybeFn === 'function') {
+      explicitExtId = extIdOrFn;
+      initFn = maybeFn;
+    }
     if (typeof initFn !== 'function') {
       console.warn('[Extensions] registerFeature argument must be a function');
       return;
     }
+    const extId = this._resolveCurrentExtId(explicitExtId);
+    const prevLoadingId = this._loadingExtId;
+    this._loadingExtId = extId;
     try {
-      const api = this.createScopedApi();
+      const api = this.createScopedApi(extId);
       initFn(api);
     } catch (err) {
-      console.warn('[Extensions] Error executing extension initFn:', err);
+      console.warn(`[Extensions] Error executing extension '${extId}' initFn:`, err);
+    } finally {
+      this._loadingExtId = prevLoadingId;
     }
   },
 
-  createScopedApi() {
+  createScopedApi(extId = '__anonymous__') {
+    const ownerId = this._resolveCurrentExtId(extId);
     return {
-      registerToolbarAction: (action) => this.registerToolbarAction(action),
-      registerPanel: (panel) => this.registerPanel(panel),
-      registerStageMode: (mode) => this.registerStageMode(mode),
-      registerShortcut: (shortcut) => this.registerShortcut(shortcut),
+      extId: ownerId,
+      registerToolbarAction: (action) => this.registerToolbarAction(action, ownerId),
+      registerPanel: (panel) => this.registerPanel(panel, ownerId),
+      registerStageMode: (mode) => this.registerStageMode(mode, ownerId),
+      enterStageMode: (id, context = {}) => this.enterStageMode(id, context),
+      exitStageMode: () => this.exitStageMode(),
+      getStageModes: () => Array.from(this.stageModes.values()).map(m => ({ id: m.id, label: m.label, extId: m.extId })),
+      getActiveStageMode: () => this.activeStageModeId,
+      registerShortcut: (shortcut) => this.registerShortcut(shortcut, ownerId),
+      onDeckOpen: (handler) => this.on('deckOpen', handler, ownerId),
+      onSessionStart: (handler) => this.on('sessionStart', handler, ownerId),
+      onSessionEnd: (handler) => this.on('sessionEnd', handler, ownerId),
+      onCardChange: (handler) => this.on('cardChange', handler, ownerId),
+      onRate: (handler) => this.on('rate', handler, ownerId),
+      onUnload: (handler) => {
+        if (typeof handler !== 'function') return () => {};
+        const rec = this._ensureExtRecord(ownerId);
+        rec.unloadCallbacks.add(handler);
+        return () => rec.unloadCallbacks.delete(handler);
+      },
+      invokeMain: async (channel, ...args) => {
+        if (!ownerId || ownerId === '__anonymous__' || !/^[a-z0-9-]+$/.test(ownerId)) {
+          throw new Error('invokeMain requires a valid extension ID');
+        }
+        const bridge = (typeof window !== 'undefined' && window.electronAPI) ? window.electronAPI : null;
+        if (!bridge || typeof bridge.invokeExtension !== 'function') {
+          throw new Error('Electron main-process extension IPC bridge is unavailable in this environment');
+        }
+        return bridge.invokeExtension(ownerId, channel, ...args);
+      },
+      getSetting: (key, defaultValue) => this.getExtensionSetting(ownerId, key, defaultValue),
+      setSetting: (key, value) => this.setExtensionSetting(ownerId, key, value),
+      getAllSettings: () => this.getExtensionSettings(ownerId),
       esc: (str) => (typeof UI !== 'undefined' && UI._esc ? UI._esc(str) : _escapeHtml(str)),
       getActiveDeck: () => (typeof DeckManager !== 'undefined' && DeckManager.getActiveDeck ? DeckManager.getActiveDeck() : null)
     };
   },
 
-  registerToolbarAction(action) {
+  async getExtensionSettings(extId) {
+    if (!extId || extId === '__anonymous__' || !/^[a-z0-9-]+$/.test(extId)) return {};
+    if (this._settingsCache.has(extId)) {
+      return { ...this._settingsCache.get(extId) };
+    }
+    if (typeof fetch !== 'function') return {};
+    try {
+      const res = await fetch(`/api/extensions/${encodeURIComponent(extId)}/settings`);
+      if (!res.ok) return {};
+      const data = await res.json();
+      const settings = (data && data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings))
+        ? data.settings
+        : {};
+      this._settingsCache.set(extId, { ...settings });
+      return { ...settings };
+    } catch (err) {
+      console.warn(`[Extensions] Failed to load settings for '${extId}':`, err);
+      return {};
+    }
+  },
+
+  async getExtensionSetting(extId, key, defaultValue) {
+    const settings = await this.getExtensionSettings(extId);
+    return Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : defaultValue;
+  },
+
+  async setExtensionSetting(extId, key, value) {
+    if (!extId || extId === '__anonymous__' || !/^[a-z0-9-]+$/.test(extId)) {
+      throw new Error('setSetting requires a valid extension ID');
+    }
+    if (typeof key !== 'string' || !key.trim()) {
+      throw new TypeError('Setting key must be a non-empty string');
+    }
+    if (typeof fetch !== 'function') {
+      const current = this._settingsCache.get(extId) || {};
+      const next = { ...current };
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+      this._settingsCache.set(extId, next);
+      return { ...next };
+    }
+    const res = await fetch(`/api/extensions/${encodeURIComponent(extId)}/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, value })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const settings = (data && data.settings && typeof data.settings === 'object') ? data.settings : {};
+    this._settingsCache.set(extId, { ...settings });
+    return { ...settings };
+  },
+
+  on(eventName, handler, extId = '__anonymous__') {
+    if (typeof eventName !== 'string' || !eventName || typeof handler !== 'function') {
+      return () => {};
+    }
+    const ownerId = this._resolveCurrentExtId(extId);
+    if (!this.eventListeners.has(eventName)) {
+      this.eventListeners.set(eventName, new Set());
+    }
+    const entry = { extId: ownerId, handler };
+    this.eventListeners.get(eventName).add(entry);
+    return () => {
+      const set = this.eventListeners.get(eventName);
+      if (set) set.delete(entry);
+    };
+  },
+
+  off(eventName, handler) {
+    const set = this.eventListeners.get(eventName);
+    if (!set) return;
+    for (const entry of Array.from(set)) {
+      if (entry.handler === handler) {
+        set.delete(entry);
+      }
+    }
+  },
+
+  emit(eventName, payload = {}) {
+    const set = this.eventListeners.get(eventName);
+    if (!set || set.size === 0) return;
+    for (const entry of Array.from(set)) {
+      try {
+        entry.handler(payload);
+      } catch (err) {
+        console.warn(`[Extensions] Error in '${eventName}' listener for '${entry.extId}':`, err);
+      }
+    }
+  },
+
+  unloadExtension(extId) {
+    if (!extId || typeof extId !== 'string') return;
+
+    const rec = this.extensionResources.get(extId);
+    if (rec) {
+      for (const cb of Array.from(rec.unloadCallbacks)) {
+        try {
+          cb();
+        } catch (err) {
+          console.warn(`[Extensions] Error in onUnload callback for '${extId}':`, err);
+        }
+      }
+
+      for (const actionId of rec.toolbarActionIds) {
+        const existingAction = this.toolbarActions.get(actionId);
+        if (existingAction && existingAction.extId && existingAction.extId !== extId) continue;
+        this.toolbarActions.delete(actionId);
+        if (typeof document !== 'undefined') {
+          const btn = document.getElementById(`btn-ext-${actionId}`);
+          if (btn && btn.parentNode && typeof btn.parentNode.removeChild === 'function') {
+            btn.parentNode.removeChild(btn);
+          }
+        }
+      }
+
+      for (const panelId of rec.panelIds) {
+        const panel = this.panels.get(panelId);
+        if (panel && panel.extId && panel.extId !== extId) continue;
+        if (panel && panel.hostEl && panel.hostEl.parentNode && typeof panel.hostEl.parentNode.removeChild === 'function') {
+          panel.hostEl.parentNode.removeChild(panel.hostEl);
+        }
+        this.panels.delete(panelId);
+      }
+
+      let stageChanged = false;
+      for (const modeId of rec.stageModeIds) {
+        const existingMode = this.stageModes.get(modeId);
+        if (existingMode && existingMode.extId && existingMode.extId !== extId) continue;
+        if (this.activeStageModeId === modeId) {
+          this.exitStageMode();
+        }
+        if (this.stageModes.delete(modeId)) {
+          stageChanged = true;
+        }
+      }
+      if (stageChanged) {
+        this.renderStageModePicker();
+      }
+    }
+
+    // Remove shortcuts owned by extId
+    this.shortcuts = this.shortcuts.filter(sc => sc.extId !== extId);
+
+    // Remove event listeners owned by extId
+    for (const set of this.eventListeners.values()) {
+      for (const entry of Array.from(set)) {
+        if (entry.extId === extId) {
+          set.delete(entry);
+        }
+      }
+    }
+
+    // Clean up empty default Add-ons toolbar slot if no buttons remain inside it
+    if (typeof document !== 'undefined') {
+      const slot = document.querySelector('.ext-toolbar-slot');
+      if (slot) {
+        const grid = (typeof slot.querySelector === 'function') ? slot.querySelector('#ext-toolbar-grid') : null;
+        const remaining = grid ? (grid.children ? grid.children.length : 0) : 0;
+        if (remaining === 0 && slot.parentNode && typeof slot.parentNode.removeChild === 'function') {
+          slot.parentNode.removeChild(slot);
+        }
+      }
+      if (typeof document.querySelectorAll === 'function') {
+        document.querySelectorAll(`script[data-extension-id="${extId}"]`).forEach(s => {
+          if (s && s.parentNode && typeof s.parentNode.removeChild === 'function') {
+            s.parentNode.removeChild(s);
+          }
+        });
+      }
+    }
+
+    this.loadedScriptIds.delete(extId);
+    this.extensionResources.delete(extId);
+    this._settingsCache.delete(extId);
+  },
+
+  registerToolbarAction(action, extId = '__anonymous__') {
     if (!action || typeof action !== 'object') {
       console.warn('[Extensions] registerToolbarAction: invalid action configuration');
       return;
     }
-    const { id, label, iconSvg, shortcutHint, onClick } = action;
+    const { id, label, iconSvg, shortcutHint, onClick, category } = action;
     if (!id || typeof id !== 'string') {
       console.warn('[Extensions] registerToolbarAction: missing action id');
       return;
     }
-    this.toolbarActions.set(id, {
+    const ownerId = this._resolveCurrentExtId(extId);
+    const existingAction = this.toolbarActions.get(id);
+    if (existingAction && existingAction.extId !== ownerId) {
+      console.warn(`[Extensions] Toolbar action id '${id}' is already owned by '${existingAction.extId}'; skipping registration from '${ownerId}'.`);
+      return;
+    }
+    const validCategories = ['tonal', 'critique', 'canvas', 'all'];
+    const normalizedCat = (typeof category === 'string' && validCategories.includes(category.toLowerCase()))
+      ? category.toLowerCase()
+      : 'all';
+
+    const entry = {
       id,
+      extId: ownerId,
+      category: normalizedCat,
       label: label || id,
       iconSvg: iconSvg || '',
       shortcutHint: shortcutHint || '',
       onClick: typeof onClick === 'function' ? onClick : null
-    });
+    };
+    this.toolbarActions.set(id, entry);
+    this._ensureExtRecord(ownerId).toolbarActionIds.add(id);
 
-    this.renderToolbarAction(this.toolbarActions.get(id));
+    this.renderToolbarAction(entry);
   },
 
   ensureToolbarSlot() {
@@ -113,12 +418,24 @@ const ExtensionHost = {
     return slot;
   },
 
+  _resolveToolbarGrid(category) {
+    if (typeof document === 'undefined') return null;
+    if (category && category !== 'all') {
+      const catGroup = document.getElementById(`group-cat-${category}`);
+      if (catGroup) {
+        const catGrid = (typeof catGroup.querySelector === 'function') ? catGroup.querySelector('.dock-group-grid') : null;
+        return catGrid || catGroup;
+      }
+    }
+    const slot = this.ensureToolbarSlot();
+    if (!slot) return null;
+    return (typeof slot.querySelector === 'function' && (slot.querySelector('#ext-toolbar-grid') || slot.querySelector('.dock-group-grid'))) || slot;
+  },
+
   renderToolbarAction(action) {
     if (!action || typeof document === 'undefined') return;
-    const slot = this.ensureToolbarSlot();
-    if (!slot) return;
-
-    const grid = (typeof slot.querySelector === 'function' && (slot.querySelector('#ext-toolbar-grid') || slot.querySelector('.dock-group-grid'))) || slot;
+    const grid = this._resolveToolbarGrid(action.category);
+    if (!grid) return;
 
     const existingBtn = document.getElementById(`btn-ext-${action.id}`);
     if (existingBtn && existingBtn.parentNode && typeof existingBtn.parentNode.removeChild === 'function') {
@@ -130,6 +447,11 @@ const ExtensionHost = {
     btn.type = 'button';
     btn.id = `btn-ext-${escFn(action.id)}`;
     btn.className = 'btn btn-hud ext-toolbar-action';
+    if (btn.dataset) {
+      btn.dataset.extId = action.extId || '__anonymous__';
+      btn.dataset.extActionId = action.id;
+      btn.dataset.extCategory = action.category || 'all';
+    }
     btn.title = `${escFn(action.label)}${action.shortcutHint ? ' [' + escFn(action.shortcutHint) + ']' : ''}`;
 
     let iconHtml = '';
@@ -165,7 +487,7 @@ const ExtensionHost = {
     }
   },
 
-  registerPanel(panel) {
+  registerPanel(panel, extId = '__anonymous__') {
     if (!panel || typeof panel !== 'object') {
       console.warn('[Extensions] registerPanel: invalid panel configuration');
       return null;
@@ -176,6 +498,12 @@ const ExtensionHost = {
       return null;
     }
 
+    const ownerId = this._resolveCurrentExtId(extId);
+    const existingPanel = this.panels.get(id);
+    if (existingPanel && existingPanel.extId !== ownerId) {
+      console.warn(`[Extensions] Panel id '${id}' is already owned by '${existingPanel.extId}'; skipping registration from '${ownerId}'.`);
+      return null;
+    }
     const escFn = (typeof UI !== 'undefined' && UI._esc) ? UI._esc : _escapeHtml;
     let hostEl = document.getElementById(`ext-panel-${id}`);
     let bodyEl = null;
@@ -184,6 +512,7 @@ const ExtensionHost = {
       hostEl = document.createElement('div');
       hostEl.id = `ext-panel-${escFn(id)}`;
       hostEl.className = 'modal-overlay ext-panel-host hidden';
+      if (hostEl.dataset) hostEl.dataset.extId = ownerId;
 
       const surfaceEl = document.createElement('div');
       surfaceEl.className = 'ext-panel-surface';
@@ -224,6 +553,7 @@ const ExtensionHost = {
         document.body.appendChild(hostEl);
       }
     } else if (hostEl) {
+      if (hostEl.dataset) hostEl.dataset.extId = ownerId;
       bodyEl = (typeof hostEl.querySelector === 'function') ? hostEl.querySelector('.ext-panel-body') : null;
     }
 
@@ -237,6 +567,7 @@ const ExtensionHost = {
 
     const panelEntry = {
       id,
+      extId: ownerId,
       title: title || id,
       hostEl,
       containerEl: bodyEl,
@@ -245,10 +576,11 @@ const ExtensionHost = {
       toggle: () => hostEl && hostEl.classList && hostEl.classList.toggle('hidden')
     };
     this.panels.set(id, panelEntry);
+    this._ensureExtRecord(ownerId).panelIds.add(id);
     return panelEntry;
   },
 
-  registerStageMode(stageMode) {
+  registerStageMode(stageMode, extId = '__anonymous__') {
     if (!stageMode || typeof stageMode !== 'object') {
       console.warn('[Extensions] registerStageMode: invalid stage mode configuration');
       return;
@@ -259,12 +591,69 @@ const ExtensionHost = {
       return;
     }
 
+    const ownerId = this._resolveCurrentExtId(extId);
+    const existingMode = this.stageModes.get(id);
+    if (existingMode && existingMode.extId !== ownerId) {
+      console.warn(`[Extensions] Stage mode id '${id}' is already owned by '${existingMode.extId}'; skipping registration from '${ownerId}'.`);
+      return;
+    }
     this.stageModes.set(id, {
       id,
+      extId: ownerId,
       label: label || id,
       onEnter: typeof onEnter === 'function' ? onEnter : null,
       onExit: typeof onExit === 'function' ? onExit : null
     });
+    this._ensureExtRecord(ownerId).stageModeIds.add(id);
+    this.renderStageModePicker();
+  },
+
+  renderStageModePicker() {
+    if (typeof document === 'undefined') return;
+    const imageStage = document.getElementById('image-stage') || document.getElementById('session-image-container');
+    let picker = document.getElementById('ext-stage-picker');
+
+    if (this.stageModes.size === 0) {
+      if (picker && picker.parentNode && typeof picker.parentNode.removeChild === 'function') {
+        picker.parentNode.removeChild(picker);
+      }
+      return;
+    }
+
+    if (!imageStage) return;
+
+    if (!picker) {
+      picker = document.createElement('div');
+      picker.id = 'ext-stage-picker';
+      picker.className = 'ext-stage-picker';
+      if (typeof picker.setAttribute === 'function') {
+        picker.setAttribute('role', 'tablist');
+        picker.setAttribute('aria-label', 'Stage Mode');
+      }
+      if (typeof imageStage.appendChild === 'function') {
+        imageStage.appendChild(picker);
+      }
+    }
+
+    picker.innerHTML = '';
+
+    const refBtn = document.createElement('button');
+    refBtn.type = 'button';
+    refBtn.className = 'ext-stage-picker-btn' + (!this.activeStageModeId ? ' active' : '');
+    refBtn.textContent = 'Reference';
+    if (refBtn.dataset) refBtn.dataset.stageModeId = '';
+    refBtn.addEventListener('click', () => this.exitStageMode());
+    if (typeof picker.appendChild === 'function') picker.appendChild(refBtn);
+
+    for (const mode of this.stageModes.values()) {
+      const modeBtn = document.createElement('button');
+      modeBtn.type = 'button';
+      modeBtn.className = 'ext-stage-picker-btn' + (this.activeStageModeId === mode.id ? ' active' : '');
+      modeBtn.textContent = mode.label;
+      if (modeBtn.dataset) modeBtn.dataset.stageModeId = mode.id;
+      modeBtn.addEventListener('click', () => this.enterStageMode(mode.id));
+      if (typeof picker.appendChild === 'function') picker.appendChild(modeBtn);
+    }
   },
 
   enterStageMode(id, context = {}) {
@@ -304,6 +693,7 @@ const ExtensionHost = {
         console.warn(`[Extensions] Error in stage mode '${id}' onEnter:`, err);
       }
     }
+    this.renderStageModePicker();
     return true;
   },
 
@@ -330,9 +720,10 @@ const ExtensionHost = {
     }
 
     this.activeStageModeId = null;
+    this.renderStageModePicker();
   },
 
-  registerShortcut(shortcut) {
+  registerShortcut(shortcut, extId = '__anonymous__') {
     if (!shortcut || typeof shortcut !== 'object') {
       console.warn('[Extensions] registerShortcut: invalid shortcut configuration');
       return;
@@ -347,13 +738,27 @@ const ExtensionHost = {
       return;
     }
 
-    this.shortcuts.push({
-      key: key.toLowerCase(),
-      shift: Boolean(shift),
-      ctrlOrCmd: Boolean(ctrlOrCmd),
+    const ownerId = this._resolveCurrentExtId(extId);
+    const normalizedKey = key.toLowerCase();
+    const isShift = Boolean(shift);
+    const isCtrlOrCmd = Boolean(ctrlOrCmd);
+
+    const existingIdx = this.shortcuts.findIndex(
+      sc => sc.extId === ownerId && sc.key === normalizedKey && sc.shift === isShift && sc.ctrlOrCmd === isCtrlOrCmd
+    );
+    const entry = {
+      extId: ownerId,
+      key: normalizedKey,
+      shift: isShift,
+      ctrlOrCmd: isCtrlOrCmd,
       description: description || '',
       handler
-    });
+    };
+    if (existingIdx >= 0) {
+      this.shortcuts[existingIdx] = entry;
+    } else {
+      this.shortcuts.push(entry);
+    }
   },
 
   handleKeyboard(e) {
@@ -380,7 +785,7 @@ const ExtensionHost = {
 };
 
 const StudioExtensions = Object.freeze({
-  registerFeature: (initFn) => ExtensionHost.registerFeature(initFn)
+  registerFeature: (extIdOrFn, maybeFn) => ExtensionHost.registerFeature(extIdOrFn, maybeFn)
 });
 
 if (typeof window !== 'undefined') {

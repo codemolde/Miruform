@@ -286,6 +286,46 @@ const UI = {
     if (btnCloseAbout) btnCloseAbout.addEventListener('click', () => this.closeAboutModal());
     const btnCloseAboutX = document.getElementById('btn-close-about-x');
     if (btnCloseAboutX) btnCloseAboutX.addEventListener('click', () => this.closeAboutModal());
+
+    // Add-ons & Template Tester Modal
+    const btnOpenAddons = document.getElementById('btn-open-addons');
+    if (btnOpenAddons) btnOpenAddons.addEventListener('click', () => this.openAddonsModal());
+    const btnCloseAddons = document.getElementById('btn-close-addons');
+    if (btnCloseAddons) btnCloseAddons.addEventListener('click', () => this.closeAddonsModal());
+    const btnCloseAddonsX = document.getElementById('btn-close-addons-x');
+    if (btnCloseAddonsX) btnCloseAddonsX.addEventListener('click', () => this.closeAddonsModal());
+    const btnAddAddonFolder = document.getElementById('btn-add-addon-folder');
+    if (btnAddAddonFolder) btnAddAddonFolder.addEventListener('click', () => this.installAddonFromFolder());
+    const btnAddAddonZip = document.getElementById('btn-add-addon-zip');
+    const addonZipInput = document.getElementById('addon-zip-input');
+    if (btnAddAddonZip && addonZipInput) {
+      btnAddAddonZip.addEventListener('click', () => {
+        addonZipInput.value = '';
+        addonZipInput.click();
+      });
+    }
+    if (addonZipInput) {
+      addonZipInput.addEventListener('change', (e) => {
+        const file = e && e.target && e.target.files ? e.target.files[0] : null;
+        if (file) {
+          this.installAddonFromZipFile(file);
+        }
+        addonZipInput.value = '';
+      });
+    }
+    const btnReloadAddons = document.getElementById('btn-reload-addons');
+    if (btnReloadAddons) btnReloadAddons.addEventListener('click', () => this.reloadAllAddons());
+    const btnInstallAddonPath = document.getElementById('btn-install-addon-path');
+    if (btnInstallAddonPath) btnInstallAddonPath.addEventListener('click', () => this.installAddonFromPath());
+    const inputAddonFolderPath = document.getElementById('input-addon-folder-path');
+    if (inputAddonFolderPath) {
+      inputAddonFolderPath.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.installAddonFromPath();
+        }
+      });
+    }
     const btnCopyDiag = document.getElementById('btn-about-copy-diag');
     if (btnCopyDiag) {
       btnCopyDiag.addEventListener('click', () => {
@@ -919,13 +959,19 @@ const UI = {
     const modalIds = [
       'modal-deck', 'modal-delete', 'modal-folder-browser',
       'modal-todays-reviewed', 'modal-wallpaper', 'modal-shortcuts',
-      'modal-backup', 'modal-session-summary', 'modal-about'
+      'modal-backup', 'modal-session-summary', 'modal-about', 'modal-addons'
     ];
     modalIds.forEach(id => {
       const el = document.getElementById(id);
       if (el) {
         el.addEventListener('click', (e) => {
-          if (e.target === el) el.classList.add('hidden');
+          if (e.target === el) {
+            if (id === 'modal-folder-browser') {
+              this.closeFolderBrowser();
+            } else {
+              el.classList.add('hidden');
+            }
+          }
         });
       }
     });
@@ -1718,6 +1764,344 @@ const UI = {
     if (modal) modal.classList.add('hidden');
   },
 
+  // ---- Add-ons & Template Tester Modal ----
+  async openAddonsModal() {
+    const modal = document.getElementById('modal-addons');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    this.setAddonsStatus('', 'info');
+    await this.refreshAddonsList();
+  },
+
+  closeAddonsModal() {
+    const modal = document.getElementById('modal-addons');
+    if (modal) modal.classList.add('hidden');
+  },
+
+  setAddonsStatus(message, type = 'info') {
+    const statusEl = document.getElementById('addons-status-msg');
+    if (!statusEl) return;
+    if (!message) {
+      statusEl.textContent = '';
+      statusEl.className = 'addons-status-msg hidden';
+      return;
+    }
+    const toneClass = (type === 'error' || type === 'success') ? `is-${type}` : 'is-info';
+    statusEl.textContent = message;
+    statusEl.className = `addons-status-msg ${toneClass}`;
+  },
+
+  _setAddonsBusy(busy) {
+    const ids = [
+      'btn-add-addon-folder',
+      'btn-add-addon-zip',
+      'btn-reload-addons',
+      'btn-install-addon-path'
+    ];
+    ids.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = Boolean(busy);
+    });
+  },
+
+  async refreshAddonsList() {
+    const listEl = document.getElementById('addons-list');
+    const badgeEl = document.getElementById('addons-count-badge');
+    if (!listEl) return;
+
+    listEl.innerHTML = '<div class="addons-empty-state">Loading installed add-ons...</div>';
+
+    try {
+      const res = await fetch('/api/extensions');
+      if (!res.ok) {
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const errData = await res.json();
+          if (errData && errData.error) errMsg = errData.error;
+        } catch (e) {}
+        throw new Error(errMsg);
+      }
+
+      const extensions = await res.json();
+      const list = Array.isArray(extensions) ? extensions : [];
+      if (badgeEl) badgeEl.textContent = String(list.length);
+
+      if (list.length === 0) {
+        listEl.innerHTML = `
+          <div class="addons-empty-state">
+            <p class="addons-empty-title">No add-ons installed yet</p>
+            <p class="addons-empty-desc">Choose a local folder containing <code>manifest.json</code> or import a <code>.zip</code> package to test and load an extension.</p>
+          </div>
+        `;
+        return;
+      }
+
+      listEl.innerHTML = list.map(ext => {
+        const isEnabled = ext.enabled !== false;
+        const caps = [];
+        if (!isEnabled) caps.push('<span class="addon-cap-badge addon-cap-disabled">Disabled</span>');
+        if (ext.hasClient) caps.push('<span class="addon-cap-badge addon-cap-client">Client</span>');
+        if (ext.hasServer) caps.push('<span class="addon-cap-badge addon-cap-server">Server</span>');
+        if (ext.hasMain) caps.push('<span class="addon-cap-badge addon-cap-main">Main</span>');
+        const originBadge = ext.removable
+          ? '<span class="addon-cap-badge addon-cap-user">Local</span>'
+          : '<span class="addon-cap-badge addon-cap-builtin">Built-in</span>';
+
+        const toggleBtn = `<button type="button" class="btn btn-secondary btn-small btn-toggle-addon" data-ext-id="${this._esc(ext.id)}" data-ext-name="${this._esc(ext.name)}" data-enabled="${isEnabled ? 'true' : 'false'}">${isEnabled ? 'Disable' : 'Enable'}</button>`;
+        const removeBtn = ext.removable
+          ? `<button type="button" class="btn btn-danger-ghost btn-small btn-remove-addon" data-ext-id="${this._esc(ext.id)}" data-ext-name="${this._esc(ext.name)}">Remove</button>`
+          : '';
+
+        return `
+          <div class="addon-card${isEnabled ? '' : ' addon-card-disabled'}" data-ext-id="${this._esc(ext.id)}">
+            <div class="addon-card-main">
+              <div class="addon-card-header">
+                <span class="addon-card-name">${this._esc(ext.name)}</span>
+                <span class="addon-card-version">v${this._esc(ext.version)}</span>
+              </div>
+              <div class="addon-card-meta">
+                <code class="addon-card-id">${this._esc(ext.id)}</code>
+                ${originBadge}
+                ${caps.join('')}
+              </div>
+            </div>
+            <div class="addon-card-actions">
+              ${toggleBtn}
+              ${removeBtn}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      listEl.querySelectorAll('.btn-toggle-addon').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const currentlyEnabled = btn.dataset.enabled === 'true';
+          this.toggleAddonEnabled(btn.dataset.extId, btn.dataset.extName, !currentlyEnabled);
+        });
+      });
+
+      listEl.querySelectorAll('.btn-remove-addon').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this.removeAddon(btn.dataset.extId, btn.dataset.extName);
+        });
+      });
+    } catch (err) {
+      if (badgeEl) badgeEl.textContent = '0';
+      listEl.innerHTML = `<div class="addons-empty-state is-error">Failed to load add-ons: ${this._esc(err.message)}</div>`;
+    }
+  },
+
+  async installAddonFromFolder() {
+    const inputEl = document.getElementById('input-addon-folder-path');
+    if (window.electronAPI && typeof window.electronAPI.pickDirectory === 'function') {
+      try {
+        const res = await window.electronAPI.pickDirectory();
+        if (!res) return;
+        if (res.error) {
+          this.setAddonsStatus(`Folder picker error: ${res.error}`, 'error');
+          return;
+        }
+        if (res.canceled || !res.path) return;
+        if (inputEl) inputEl.value = res.path;
+        await this.installAddonFromPath(res.path);
+      } catch (err) {
+        this.setAddonsStatus(`Failed to open folder picker: ${err.message}`, 'error');
+      }
+      return;
+    }
+
+    // Web / browser mode fallback: reuse the built-in folder browser modal
+    const modal = document.getElementById('modal-folder-browser');
+    if (!modal) {
+      this.setAddonsStatus('Enter the add-on folder path below and click "Install / Update".', 'info');
+      if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+      return;
+    }
+    this.folderBrowserTargetInputId = 'input-addon-folder-path';
+    const currentVal = inputEl ? inputEl.value.trim() : '';
+    await this.browseTo(currentVal || undefined);
+    modal.classList.remove('hidden');
+  },
+
+  async installAddonFromPath(explicitPath) {
+    const inputEl = document.getElementById('input-addon-folder-path');
+    const folderPath = (typeof explicitPath === 'string' ? explicitPath : (inputEl ? inputEl.value : '')).trim();
+    if (!folderPath) {
+      this.setAddonsStatus('Select an add-on folder or enter a path containing manifest.json.', 'error');
+      if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+      return;
+    }
+    if (inputEl) inputEl.value = folderPath;
+
+    this._setAddonsBusy(true);
+    this.setAddonsStatus('Installing add-on...', 'info');
+    try {
+      const res = await fetch('/api/extensions/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderPath, overwrite: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const ext = data.extension || {};
+      if (ext.hasClient && typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.loadClientExtensions === 'function') {
+        await ExtensionHost.loadClientExtensions({ onlyId: ext.id, forceReload: true });
+      }
+      await this.refreshAddonsList();
+      const restartNote = data.requiresRestartForMain ? ' Restart Miruform to apply main-process changes.' : '';
+      this.setAddonsStatus(`Installed "${ext.name || ext.id}" v${ext.version || ''}.${restartNote}`.trim(), 'success');
+      this.showToast(`Add-on "${ext.name || ext.id}" installed`, 'sparkles');
+    } catch (err) {
+      this.setAddonsStatus(`Install failed: ${err.message}`, 'error');
+    } finally {
+      this._setAddonsBusy(false);
+    }
+  },
+
+  async installAddonFromZipFile(file) {
+    if (!file) return;
+    const MAX_ADDON_ZIP_BYTES = 25 * 1024 * 1024;
+    if (file.size === 0 || file.size > MAX_ADDON_ZIP_BYTES) {
+      this.setAddonsStatus('Add-on .zip archive must be between 1 byte and 25 MB.', 'error');
+      return;
+    }
+
+    this._setAddonsBusy(true);
+    this.setAddonsStatus(`Installing ${file.name || 'add-on archive'}...`, 'info');
+    try {
+      const zipBase64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(new Error('Failed to read selected .zip file'));
+        reader.readAsDataURL(file);
+      });
+      if (!zipBase64) {
+        throw new Error('Could not read .zip archive contents');
+      }
+
+      const res = await fetch('/api/extensions/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ zipBase64, overwrite: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const ext = data.extension || {};
+      if (ext.hasClient && typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.loadClientExtensions === 'function') {
+        await ExtensionHost.loadClientExtensions({ onlyId: ext.id, forceReload: true });
+      }
+      await this.refreshAddonsList();
+      const restartNote = data.requiresRestartForMain ? ' Restart Miruform to apply main-process changes.' : '';
+      this.setAddonsStatus(`Installed "${ext.name || ext.id}" v${ext.version || ''}.${restartNote}`.trim(), 'success');
+      this.showToast(`Add-on "${ext.name || ext.id}" installed`, 'sparkles');
+    } catch (err) {
+      this.setAddonsStatus(`Import failed: ${err.message}`, 'error');
+    } finally {
+      this._setAddonsBusy(false);
+    }
+  },
+
+  async reloadAllAddons() {
+    this._setAddonsBusy(true);
+    this.setAddonsStatus('Reloading add-ons...', 'info');
+    try {
+      const res = await fetch('/api/extensions/reload', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.loadClientExtensions === 'function') {
+        await ExtensionHost.loadClientExtensions({ forceReload: true });
+      }
+      await this.refreshAddonsList();
+      const count = Array.isArray(data.extensions) ? data.extensions.length : 0;
+      this.setAddonsStatus(`Reloaded ${count} add-on${count === 1 ? '' : 's'}.`, 'success');
+      this.showToast('Add-ons reloaded', 'refresh');
+    } catch (err) {
+      this.setAddonsStatus(`Reload failed: ${err.message}`, 'error');
+    } finally {
+      this._setAddonsBusy(false);
+    }
+  },
+
+  async removeAddon(extId, extName) {
+    if (!extId) return;
+    const displayName = extName || extId;
+    const confirmMsg = `Remove add-on "${displayName}" (${extId})?`;
+    const confirmed = (typeof window.confirm === 'function') ? window.confirm(confirmMsg) : true;
+    if (!confirmed) return;
+
+    this._setAddonsBusy(true);
+    this.setAddonsStatus(`Removing "${displayName}"...`, 'info');
+    try {
+      const res = await fetch(`/api/extensions/${encodeURIComponent(extId)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.unloadExtension === 'function') {
+        ExtensionHost.unloadExtension(extId);
+      } else {
+        if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+          document.querySelectorAll(`script[data-extension-id="${extId}"]`).forEach(s => {
+            if (s && s.parentNode && typeof s.parentNode.removeChild === 'function') {
+              s.parentNode.removeChild(s);
+            }
+          });
+        }
+        if (typeof ExtensionHost !== 'undefined' && ExtensionHost.loadedScriptIds && typeof ExtensionHost.loadedScriptIds.delete === 'function') {
+          ExtensionHost.loadedScriptIds.delete(extId);
+        }
+      }
+      await this.refreshAddonsList();
+      this.setAddonsStatus(`Removed "${displayName}" and cleaned up its UI.`, 'success');
+      this.showToast(`Add-on "${displayName}" removed`, 'trash');
+    } catch (err) {
+      this.setAddonsStatus(`Remove failed: ${err.message}`, 'error');
+    } finally {
+      this._setAddonsBusy(false);
+    }
+  },
+
+  async toggleAddonEnabled(extId, extName, nextEnabled) {
+    if (!extId) return;
+    const displayName = extName || extId;
+    this._setAddonsBusy(true);
+    this.setAddonsStatus(`${nextEnabled ? 'Enabling' : 'Disabling'} "${displayName}"...`, 'info');
+    try {
+      const res = await fetch(`/api/extensions/${encodeURIComponent(extId)}/enabled`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: Boolean(nextEnabled) })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (nextEnabled) {
+        if (data.extension && data.extension.hasClient && typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.loadClientExtensions === 'function') {
+          await ExtensionHost.loadClientExtensions({ onlyId: extId, forceReload: true });
+        }
+      } else if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.unloadExtension === 'function') {
+        ExtensionHost.unloadExtension(extId);
+      }
+      await this.refreshAddonsList();
+      const mainNote = data.requiresRestartForMain ? ' Restart the desktop app to apply main-process changes.' : '';
+      this.setAddonsStatus(`${nextEnabled ? 'Enabled' : 'Disabled'} "${displayName}".${mainNote}`, 'success');
+      this.showToast(`Add-on "${displayName}" ${nextEnabled ? 'enabled' : 'disabled'}`, 'info');
+    } catch (err) {
+      this.setAddonsStatus(`Failed to update "${displayName}": ${err.message}`, 'error');
+    } finally {
+      this._setAddonsBusy(false);
+    }
+  },
+
   triggerHotkeyFeedback(elementId) {
     const el = document.getElementById(elementId);
     if (!el) return;
@@ -1843,6 +2227,11 @@ const UI = {
       }
       if (this.isTagDockOpen) {
         this.toggleTagDock(false);
+        return;
+      }
+      const folderBrowserModal = document.getElementById('modal-folder-browser');
+      if (folderBrowserModal && folderBrowserModal.classList && !folderBrowserModal.classList.contains('hidden')) {
+        this.closeFolderBrowser();
         return;
       }
       const openModals = document.querySelectorAll('.modal-overlay:not(.hidden)');
@@ -3600,6 +3989,9 @@ const UI = {
     }
 
     this.showView('view-deck-detail');
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('deckOpen', { deckId, deck });
+    }
 
     // Reset board state on deck change
     if (this.cachedImagesDeckId !== deckId) {
@@ -4403,6 +4795,16 @@ const UI = {
     if (reviewEmpty) reviewEmpty.classList.add('hidden');
     this.showSessionContent(true);
 
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('sessionStart', {
+        deckId: this.currentDeckId,
+        deck,
+        mode: 'board',
+        queueLength: (this.boardState && Array.isArray(this.boardState.filteredReferences)) ? this.boardState.filteredReferences.length : 0,
+        tagFilter: this.boardState ? (this.boardState.tagFilter || null) : null
+      });
+    }
+
     this.renderBoardStageImage(ref);
     this.updateBoardNavUI();
   },
@@ -4411,6 +4813,14 @@ const UI = {
     if (!ref) return;
 
     ArtistToolbox.reset();
+
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('cardChange', {
+        deckId: this.currentDeckId,
+        image: ref,
+        mode: 'board'
+      });
+    }
 
     // Reset sketch overlay when advancing to new reference
     if (typeof SketchOverlay !== 'undefined' && SketchOverlay.active) {
@@ -4596,6 +5006,7 @@ const UI = {
   },
 
   closeBoardStage() {
+    const wasOpen = this.isBoardStageOpen || this.sessionSource === 'board';
     this.isBoardStageOpen = false;
     this.sessionSource = null;
     if (this.boardState) {
@@ -4604,6 +5015,13 @@ const UI = {
     }
     if (typeof BoardManager !== 'undefined') {
       BoardManager.closeStage();
+    }
+    if (wasOpen && typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('sessionEnd', {
+        deckId: this.currentDeckId,
+        mode: 'board',
+        stats: null
+      });
     }
 
     const select = document.getElementById('select-board-slide-interval');
@@ -5151,6 +5569,15 @@ const UI = {
     this.showSessionContent(true);
 
     ArtistToolbox.reset();
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('sessionStart', {
+        deckId: this.currentDeckId,
+        deck,
+        mode,
+        queueLength: SessionManager.queue.length,
+        tagFilter: this.selectedTagFilter
+      });
+    }
     this.startTimerIfNeeded();
     this.showNextImage();
   },
@@ -5182,6 +5609,13 @@ const UI = {
 
     this.clearBlurOverlay();
     ArtistToolbox.reset();
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('cardChange', {
+        deckId: SessionManager.deckId,
+        image,
+        mode: SessionManager.mode
+      });
+    }
 
     // Reset sketch overlay when advancing to new reference
     if (typeof SketchOverlay !== 'undefined' && SketchOverlay.active) {
@@ -5414,6 +5848,15 @@ const UI = {
 
     SessionManager.sessionStats[difficulty] = (SessionManager.sessionStats[difficulty] || 0) + 1;
     SessionManager.sessionStats.total++;
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('rate', {
+        deckId: SessionManager.deckId,
+        image,
+        difficulty,
+        duration,
+        stats: { ...SessionManager.sessionStats }
+      });
+    }
 
     if (difficulty === 'again' && SessionManager.mode !== 'free') {
       SessionManager.requeueCard(image.id);
@@ -5488,6 +5931,12 @@ const UI = {
 
     // Asynchronous non-blocking disk sync so navigation transitions immediately
     Storage.syncToDisk(false).catch(() => { });
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
+      ExtensionHost.emit('sessionEnd', {
+        deckId: this.currentDeckId,
+        stats: (typeof SessionManager !== 'undefined' && SessionManager.sessionStats) ? { ...SessionManager.sessionStats } : null
+      });
+    }
 
     this.openDeckDetail(this.currentDeckId);
   },
@@ -5823,6 +6272,7 @@ const UI = {
   },
 
   closeFolderBrowser() {
+    this.folderBrowserTargetInputId = null;
     document.getElementById('modal-folder-browser').classList.add('hidden');
   },
 
@@ -5889,15 +6339,18 @@ const UI = {
   },
 
   selectBrowsedFolder() {
-    if (this.folderBrowserCurrentPath) {
-      const targetId = this.folderBrowserTargetInputId || 'input-deck-folder';
+    const selectedPath = this.folderBrowserCurrentPath;
+    const targetId = this.folderBrowserTargetInputId || 'input-deck-folder';
+    if (selectedPath) {
       const targetInput = document.getElementById(targetId);
       if (targetInput) {
-        targetInput.value = this.folderBrowserCurrentPath;
+        targetInput.value = selectedPath;
       }
     }
-    this.folderBrowserTargetInputId = null;
     this.closeFolderBrowser();
+    if (selectedPath && targetId === 'input-addon-folder-path') {
+      this.installAddonFromPath(selectedPath);
+    }
   },
 
   // ---- Delete Modal ----

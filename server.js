@@ -94,6 +94,137 @@ fs.mkdirSync(PACKS_DIR, { recursive: true });
 // In-memory set of folders explicitly trusted (e.g. chosen via native folder picker this session)
 const trustedFolders = new Set();
 const extensionAllowedFolders = new Set();
+const extensionAllowedFoldersByExt = new Map();
+
+function rebuildExtensionAllowedFolders() {
+  extensionAllowedFolders.clear();
+  for (const dirs of extensionAllowedFoldersByExt.values()) {
+    for (const d of dirs) {
+      extensionAllowedFolders.add(d);
+    }
+  }
+}
+
+function getExtensionsStateFilePath() {
+  return path.join(USERDATA_DIR, 'extensions', 'state.json');
+}
+
+function readExtensionsState() {
+  const fallback = { disabled: [], settings: {} };
+  try {
+    const statePath = getExtensionsStateFilePath();
+    if (!fs.existsSync(statePath)) return fallback;
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
+    const disabled = Array.isArray(parsed.disabled)
+      ? Array.from(new Set(parsed.disabled.filter(id => typeof id === 'string' && /^[a-z0-9-]+$/.test(id))))
+      : [];
+    const settings = (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings))
+      ? parsed.settings
+      : {};
+    return { disabled, settings };
+  } catch (err) {
+    console.warn('[Extensions] Failed to read extensions state.json:', err.message);
+    return fallback;
+  }
+}
+
+const RESERVED_SETTING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function writeExtensionsState(state) {
+  const extRoot = path.join(USERDATA_DIR, 'extensions');
+  fs.mkdirSync(extRoot, { recursive: true });
+  const statePath = getExtensionsStateFilePath();
+  const tempPath = `${statePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const payload = {
+    disabled: Array.isArray(state.disabled) ? Array.from(new Set(state.disabled)) : [],
+    settings: (state.settings && typeof state.settings === 'object' && !Array.isArray(state.settings)) ? state.settings : {}
+  };
+  fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tempPath, statePath);
+  return payload;
+}
+
+function getExtensionSettings(extId) {
+  const state = readExtensionsState();
+  const raw = Object.prototype.hasOwnProperty.call(state.settings, extId) ? state.settings[extId] : null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return { ...raw };
+}
+
+function setExtensionSetting(extId, key, value) {
+  if (typeof key !== 'string' || !key.trim()) {
+    throw new TypeError('Setting key must be a non-empty string');
+  }
+  if (RESERVED_SETTING_KEYS.has(key)) {
+    throw new TypeError(`Reserved setting key is not allowed: ${key}`);
+  }
+  const state = readExtensionsState();
+  const existing = Object.prototype.hasOwnProperty.call(state.settings, extId) ? state.settings[extId] : null;
+  const current = (existing && typeof existing === 'object' && !Array.isArray(existing))
+    ? { ...existing }
+    : {};
+  if (value === undefined) {
+    delete current[key];
+  } else {
+    current[key] = value;
+  }
+  state.settings[extId] = current;
+  writeExtensionsState(state);
+  return { ...current };
+}
+
+function setExtensionSettings(extId, patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new TypeError('Settings payload must be a plain object');
+  }
+  const state = readExtensionsState();
+  const existing = Object.prototype.hasOwnProperty.call(state.settings, extId) ? state.settings[extId] : null;
+  const current = (existing && typeof existing === 'object' && !Array.isArray(existing))
+    ? { ...existing }
+    : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (typeof k !== 'string' || !k.trim()) continue;
+    if (RESERVED_SETTING_KEYS.has(k)) {
+      throw new TypeError(`Reserved setting key is not allowed: ${k}`);
+    }
+    if (v === undefined) delete current[k];
+    else current[k] = v;
+  }
+  state.settings[extId] = current;
+  writeExtensionsState(state);
+  return { ...current };
+}
+
+function setExtensionEnabledState(extId, enabled) {
+  const state = readExtensionsState();
+  const disabledSet = new Set(state.disabled);
+  if (enabled) {
+    disabledSet.delete(extId);
+  } else {
+    disabledSet.add(extId);
+  }
+  state.disabled = Array.from(disabledSet);
+  writeExtensionsState(state);
+  return enabled;
+}
+
+function removeExtensionState(extId) {
+  const state = readExtensionsState();
+  let changed = false;
+  const nextDisabled = state.disabled.filter(id => id !== extId);
+  if (nextDisabled.length !== state.disabled.length) {
+    state.disabled = nextDisabled;
+    changed = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(state.settings, extId)) {
+    delete state.settings[extId];
+    changed = true;
+  }
+  if (changed) {
+    writeExtensionsState(state);
+  }
+}
 
 /**
  * Registers an absolute folder path into the trusted folders Set.
@@ -361,10 +492,10 @@ function discoverExtensionManifestDirs(searchDirs) {
         }
       }
 
-      // Check immediate subdirectories
+      // Check immediate subdirectories (skip hidden/temp directories such as ._extract_*)
       const entries = fs.readdirSync(baseDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (entry.isDirectory() && path.basename(entry.name) === entry.name) {
+        if (entry.isDirectory() && !entry.name.startsWith('.') && path.basename(entry.name) === entry.name) {
           const subDir = path.join(baseDir, entry.name);
           try {
             const realSub = fs.realpathSync(subDir);
@@ -381,8 +512,11 @@ function discoverExtensionManifestDirs(searchDirs) {
 }
 
 function loadExtensions(options = {}) {
-  const searchDirs = options.searchDirs || getExtensionSearchDirs();
-  const extDirs = discoverExtensionManifestDirs(searchDirs);
+  const extDirs = Array.isArray(options.exactDirs)
+    ? options.exactDirs
+    : discoverExtensionManifestDirs(options.searchDirs || getExtensionSearchDirs());
+  const extState = readExtensionsState();
+  const disabledSet = new Set(extState.disabled);
 
   for (const extDir of extDirs) {
     try {
@@ -453,7 +587,10 @@ function loadExtensions(options = {}) {
         }
       }
 
+      const isEnabled = !disabledSet.has(id);
+
       // Validate and invoke serverEntry if defined
+      let validServerEntryPath = null;
       if (serverEntry !== undefined && serverEntry !== null) {
         if (typeof serverEntry !== 'string') {
           console.warn(`[Extensions] Extension '${id}' serverEntry must be a string.`);
@@ -477,65 +614,87 @@ function loadExtensions(options = {}) {
           console.warn(`[Extensions] Extension '${id}' serverEntry escapes extension folder: ${serverEntry}`);
           continue;
         }
+        validServerEntryPath = realServer;
 
-        const api = {
-                registerRoute: (method, subPath, handler) => {
-                  if (typeof method !== 'string') {
-                    throw new TypeError('HTTP method must be a string (GET, POST, DELETE)');
-                  }
-                  const httpMethod = method.toUpperCase();
-                  if (!['GET', 'POST', 'DELETE'].includes(httpMethod)) {
-                    throw new Error(`Unsupported HTTP method: ${method}. Allowed: GET, POST, DELETE`);
-                  }
-                  if (typeof handler !== 'function') {
-                    throw new TypeError('Route handler must be a function');
-                  }
-                  if (typeof subPath !== 'string') {
-                    throw new TypeError('Route subPath must be a string');
-                  }
-
-                  const posixSubPath = subPath.replace(/\\/g, '/');
-                  const normalizedSub = path.posix.normalize('/' + posixSubPath);
-                  if (normalizedSub.startsWith('/..') || normalizedSub.includes('/../')) {
-                    throw new Error(`Path traversal detected in subPath: ${subPath}`);
-                  }
-
-                  const routePath = `/api/ext/${id}${normalizedSub === '/' ? '' : normalizedSub}`;
-                  if (normalizedSub === '/') {
-                    app[httpMethod.toLowerCase()](`/api/ext/${id}`, handler);
-                    app[httpMethod.toLowerCase()](`/api/ext/${id}/`, handler);
-                  } else {
-                    app[httpMethod.toLowerCase()](routePath, handler);
-                  }
-                },
-                registerAllowedFolder: (dirPath) => {
-                  if (!dirPath || typeof dirPath !== 'string') {
-                    throw new TypeError('Allowed directory path must be a non-empty string');
-                  }
-                  let realDir;
-                  try {
-                    realDir = fs.realpathSync(dirPath);
-                  } catch (e) {
-                    throw new Error(`Allowed folder does not exist or cannot be accessed: ${dirPath}`);
-                  }
-                  const stat = fs.statSync(realDir);
-                  if (!stat.isDirectory()) {
-                    throw new Error(`Allowed folder must be a directory: ${dirPath}`);
-                  }
-                  extensionAllowedFolders.add(realDir);
-                },
-                userDataDir: USERDATA_DIR
-              };
-
-              const extModule = require(realServer);
-              if (typeof extModule.registerFeature === 'function') {
-                extModule.registerFeature(api);
-              } else if (typeof extModule === 'function') {
-                extModule(api);
-              } else {
-                console.warn(`[Extensions] Extension '${id}' serverEntry does not export registerFeature function.`);
+        if (isEnabled) {
+          const api = {
+            registerRoute: (method, subPath, handler) => {
+              if (typeof method !== 'string') {
+                throw new TypeError('HTTP method must be a string (GET, POST, DELETE)');
               }
+              const httpMethod = method.toUpperCase();
+              if (!['GET', 'POST', 'DELETE'].includes(httpMethod)) {
+                throw new Error(`Unsupported HTTP method: ${method}. Allowed: GET, POST, DELETE`);
+              }
+              if (typeof handler !== 'function') {
+                throw new TypeError('Route handler must be a function');
+              }
+              if (typeof subPath !== 'string') {
+                throw new TypeError('Route subPath must be a string');
+              }
+
+              const posixSubPath = subPath.replace(/\\/g, '/');
+              const normalizedSub = path.posix.normalize('/' + posixSubPath);
+              if (normalizedSub.startsWith('/..') || normalizedSub.includes('/../')) {
+                throw new Error(`Path traversal detected in subPath: ${subPath}`);
+              }
+
+              const routePath = `/api/ext/${id}${normalizedSub === '/' ? '' : normalizedSub}`;
+              if (normalizedSub === '/') {
+                app[httpMethod.toLowerCase()](`/api/ext/${id}`, handler);
+                app[httpMethod.toLowerCase()](`/api/ext/${id}/`, handler);
+              } else {
+                app[httpMethod.toLowerCase()](routePath, handler);
+              }
+            },
+            registerAllowedFolder: (dirPath) => {
+              if (!dirPath || typeof dirPath !== 'string') {
+                throw new TypeError('Allowed directory path must be a non-empty string');
+              }
+              let realDir;
+              try {
+                realDir = fs.realpathSync(dirPath);
+              } catch (e) {
+                throw new Error(`Allowed folder does not exist or cannot be accessed: ${dirPath}`);
+              }
+              const stat = fs.statSync(realDir);
+              if (!stat.isDirectory()) {
+                throw new Error(`Allowed folder must be a directory: ${dirPath}`);
+              }
+              if (!extensionAllowedFoldersByExt.has(id)) {
+                extensionAllowedFoldersByExt.set(id, new Set());
+              }
+              extensionAllowedFoldersByExt.get(id).add(realDir);
+              extensionAllowedFolders.add(realDir);
+            },
+            getSetting: (key, defaultValue) => {
+              const settings = getExtensionSettings(id);
+              return Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : defaultValue;
+            },
+            setSetting: (key, value) => setExtensionSetting(id, key, value),
+            getAllSettings: () => getExtensionSettings(id),
+            userDataDir: USERDATA_DIR
+          };
+
+          const extModule = require(realServer);
+          if (typeof extModule.registerFeature === 'function') {
+            extModule.registerFeature(api);
+          } else if (typeof extModule === 'function') {
+            extModule(api);
+          } else {
+            console.warn(`[Extensions] Extension '${id}' serverEntry does not export registerFeature function.`);
+          }
+        }
       }
+
+      const userExtRoot = path.join(USERDATA_DIR, 'extensions');
+      let isRemovable = false;
+      try {
+        if (fs.existsSync(userExtRoot)) {
+          const realUserExtRoot = fs.realpathSync(userExtRoot);
+          isRemovable = isPathInside(realExtDir, realUserExtRoot) && realExtDir !== realUserExtRoot;
+        }
+      } catch (e) { }
 
       loadedExtensions.set(id, {
         id,
@@ -543,13 +702,138 @@ function loadExtensions(options = {}) {
         version,
         extDir: realExtDir,
         clientEntryPath: validClientEntryPath,
-        hasClient: Boolean(validClientEntryPath)
+        serverEntryPath: validServerEntryPath,
+        hasClient: Boolean(validClientEntryPath),
+        hasServer: Boolean(serverEntry),
+        hasMain: Boolean(mainEntry),
+        removable: isRemovable,
+        enabled: isEnabled
       });
-      console.log(`[Extensions] Loaded extension: ${id} v${version} (${name})`);
+      console.log(`[Extensions] ${isEnabled ? 'Loaded' : 'Registered disabled'} extension: ${id} v${version} (${name})`);
     } catch (err) {
       console.warn(`[Extensions] Error loading extension at ${extDir}:`, err.message);
     }
   }
+}
+
+function validateExtensionSourceDir(sourceDir) {
+  let realSource;
+  try {
+    realSource = fs.realpathSync(sourceDir);
+  } catch (err) {
+    return { valid: false, status: 404, error: `Extension folder not found: ${sourceDir}` };
+  }
+
+  if (!fs.statSync(realSource).isDirectory()) {
+    return { valid: false, status: 400, error: 'Selected path is not a directory' };
+  }
+
+  const manifestPath = path.join(realSource, 'manifest.json');
+  if (!fs.existsSync(manifestPath) || !fs.statSync(manifestPath).isFile()) {
+    return { valid: false, status: 400, error: 'No manifest.json found in the selected folder' };
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    return { valid: false, status: 400, error: `Invalid JSON in manifest.json: ${err.message}` };
+  }
+
+  if (!manifest || typeof manifest !== 'object') {
+    return { valid: false, status: 400, error: 'manifest.json must be a JSON object' };
+  }
+
+  const { id, name, version, clientEntry, serverEntry, mainEntry } = manifest;
+  if (typeof id !== 'string' || !/^[a-z0-9-]+$/.test(id) || path.basename(id) !== id) {
+    return { valid: false, status: 400, error: `Invalid extension id "${id}". Use lowercase letters, numbers, and hyphens only (e.g. my-addon).` };
+  }
+  if (typeof name !== 'string' || !name.trim()) {
+    return { valid: false, status: 400, error: 'manifest.json must include a non-empty "name" field' };
+  }
+  if (typeof version !== 'string' || !version.trim()) {
+    return { valid: false, status: 400, error: 'manifest.json must include a non-empty "version" field' };
+  }
+
+  const entriesToValidate = [
+    ['clientEntry', clientEntry],
+    ['serverEntry', serverEntry],
+    ['mainEntry', mainEntry]
+  ];
+  for (const [field, entryVal] of entriesToValidate) {
+    if (entryVal === undefined || entryVal === null) continue;
+    if (typeof entryVal !== 'string' || !entryVal.trim()) {
+      return { valid: false, status: 400, error: `manifest.json "${field}" must be a non-empty string` };
+    }
+    const normalized = path.normalize(entryVal);
+    if (path.isAbsolute(normalized) || normalized.startsWith('..')) {
+      return { valid: false, status: 400, error: `"${field}" cannot escape the extension folder: ${entryVal}` };
+    }
+    const resolvedEntry = path.resolve(realSource, normalized);
+    let realEntry;
+    try {
+      realEntry = fs.realpathSync(resolvedEntry);
+    } catch (e) {
+      return { valid: false, status: 400, error: `Referenced ${field} file not found: ${entryVal}` };
+    }
+    if (!isPathInside(realEntry, realSource) || !fs.statSync(realEntry).isFile()) {
+      return { valid: false, status: 400, error: `Referenced ${field} must be a file inside the extension folder` };
+    }
+  }
+
+  return { valid: true, realSource, manifest };
+}
+
+function copyExtensionDirectory(srcDir, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const nameLower = entry.name.toLowerCase();
+    if (entry.name === '.DS_Store' || entry.name.startsWith('._') || nameLower === '__macosx' || entry.name === '.git') {
+      continue;
+    }
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyExtensionDirectory(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function unloadExtensionFromCache(extId, extDirPath = null) {
+  const existing = loadedExtensions.get(extId);
+  const targetDir = extDirPath || (existing && existing.extDir) || null;
+  if (existing && existing.serverEntryPath) {
+    try {
+      const resolvedKey = require.resolve(existing.serverEntryPath);
+      delete require.cache[resolvedKey];
+    } catch (e) { }
+  }
+  if (targetDir) {
+    let realTargetDir = targetDir;
+    try { realTargetDir = fs.realpathSync(targetDir); } catch (e) { }
+    for (const cacheKey of Object.keys(require.cache)) {
+      if (isPathInside(cacheKey, realTargetDir) || isPathInside(cacheKey, targetDir)) {
+        delete require.cache[cacheKey];
+      }
+    }
+  }
+  if (app && app._router && Array.isArray(app._router.stack)) {
+    const exactPath = `/api/ext/${extId}`;
+    const prefix = `/api/ext/${extId}/`;
+    app._router.stack = app._router.stack.filter(layer => {
+      const routePath = layer && layer.route && layer.route.path;
+      if (typeof routePath !== 'string') return true;
+      return routePath !== exactPath && !routePath.startsWith(prefix);
+    });
+  }
+  if (extensionAllowedFoldersByExt.has(extId)) {
+    extensionAllowedFoldersByExt.delete(extId);
+    rebuildExtensionAllowedFolders();
+  }
+  loadedExtensions.delete(extId);
 }
 
 // GET /api/extensions - Return loaded client extension metadata
@@ -558,9 +842,324 @@ app.get('/api/extensions', (req, res) => {
     id: ext.id,
     name: ext.name,
     version: ext.version,
-    hasClient: Boolean(ext.clientEntryPath)
+    hasClient: Boolean(ext.clientEntryPath),
+    hasServer: Boolean(ext.hasServer),
+    hasMain: Boolean(ext.hasMain),
+    removable: Boolean(ext.removable),
+    enabled: ext.enabled !== false
   }));
   res.json(list);
+});
+
+// POST /api/extensions/install - Install or update a local add-on from a folder path or .zip archive
+app.post('/api/extensions/install', (req, res) => {
+  let tempExtractDir = null;
+  let tempZipPath = null;
+  let backupDir = null;
+  let destDir = null;
+  try {
+    const { folderPath, zipBase64, overwrite = true } = req.body || {};
+
+    if (!folderPath && !zipBase64) {
+      return res.status(400).json({ error: 'Provide either "folderPath" or "zipBase64" to install an add-on' });
+    }
+
+    let sourceDirToValidate = null;
+
+    if (folderPath) {
+      if (typeof folderPath !== 'string' || !folderPath.trim() || folderPath.includes('\0')) {
+        return res.status(400).json({ error: 'Invalid folderPath' });
+      }
+      const resolved = path.resolve(folderPath.trim());
+      if (process.env.APP_RUNTIME === 'electron') {
+        if (!isPathAllowedInRegisteredDecks(resolved)) {
+          return res.status(403).json({ error: 'Access denied: choose the add-on folder using the native folder picker' });
+        }
+      }
+      sourceDirToValidate = resolved;
+    } else if (zipBase64) {
+      if (typeof zipBase64 !== 'string' || !zipBase64.trim()) {
+        return res.status(400).json({ error: 'Invalid zipBase64 payload' });
+      }
+      const cleanBase64 = zipBase64.replace(/^data:[^;]*;base64,/, '');
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      const MAX_ADDON_ZIP_BYTES = 25 * 1024 * 1024;
+      if (buffer.length === 0 || buffer.length > MAX_ADDON_ZIP_BYTES) {
+        return res.status(413).json({ error: 'Add-on archive must be between 1 byte and 25 MB' });
+      }
+
+      const extRoot = path.join(USERDATA_DIR, 'extensions');
+      fs.mkdirSync(extRoot, { recursive: true });
+      const token = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      tempZipPath = path.join(extRoot, `._upload_${token}.zip`);
+      tempExtractDir = path.join(extRoot, `._extract_${token}`);
+      fs.writeFileSync(tempZipPath, buffer);
+
+      try {
+        safeExtractZipFile(tempZipPath, tempExtractDir, {
+          maxFiles: 500,
+          maxTotalSize: 50 * 1024 * 1024,
+          maxSingleFileSize: 20 * 1024 * 1024
+        });
+      } catch (zipErr) {
+        return res.status(400).json({ error: `Invalid add-on archive: ${zipErr.message}` });
+      }
+
+      // Locate manifest.json at archive root or inside a single top-level folder
+      if (fs.existsSync(path.join(tempExtractDir, 'manifest.json'))) {
+        sourceDirToValidate = tempExtractDir;
+      } else {
+        const subEntries = fs.readdirSync(tempExtractDir, { withFileTypes: true })
+          .filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== '__MACOSX');
+        const matchingSub = subEntries.find(e => fs.existsSync(path.join(tempExtractDir, e.name, 'manifest.json')));
+        if (matchingSub) {
+          sourceDirToValidate = path.join(tempExtractDir, matchingSub.name);
+        } else {
+          return res.status(400).json({ error: 'Archive does not contain a manifest.json at root or top-level folder' });
+        }
+      }
+    }
+
+    const validation = validateExtensionSourceDir(sourceDirToValidate);
+    if (!validation.valid) {
+      return res.status(validation.status || 400).json({ error: validation.error });
+    }
+
+    const { realSource, manifest } = validation;
+    const extId = manifest.id;
+    const extRoot = path.join(USERDATA_DIR, 'extensions');
+    fs.mkdirSync(extRoot, { recursive: true });
+    const realExtRoot = fs.realpathSync(extRoot);
+    destDir = path.join(realExtRoot, extId);
+
+    if (!isPathInside(destDir, realExtRoot) || destDir === realExtRoot) {
+      return res.status(400).json({ error: 'Invalid destination path for extension' });
+    }
+
+    const isSameDir = fs.existsSync(destDir) && fs.realpathSync(destDir) === realSource;
+    if (!isSameDir && isPathInside(destDir, realSource)) {
+      return res.status(400).json({ error: 'Source folder cannot contain the destination extensions directory' });
+    }
+    if (!isSameDir) {
+      if (fs.existsSync(destDir)) {
+        if (!overwrite) {
+          return res.status(409).json({ error: `Extension "${extId}" is already installed` });
+        }
+        backupDir = path.join(realExtRoot, `._backup_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+        fs.renameSync(destDir, backupDir);
+      }
+      try {
+        copyExtensionDirectory(realSource, destDir);
+      } catch (copyErr) {
+        if (fs.existsSync(destDir)) fs.rmSync(destDir, { recursive: true, force: true });
+        if (backupDir && fs.existsSync(backupDir)) {
+          fs.renameSync(backupDir, destDir);
+          backupDir = null;
+        }
+        throw copyErr;
+      }
+    }
+
+    unloadExtensionFromCache(extId, destDir);
+    loadExtensions({ searchDirs: [realExtRoot] });
+
+    const loaded = loadedExtensions.get(extId);
+    if (!loaded) {
+      if (!isSameDir) {
+        try { if (fs.existsSync(destDir)) fs.rmSync(destDir, { recursive: true, force: true }); } catch (e) { }
+        if (backupDir && fs.existsSync(backupDir)) {
+          try {
+            fs.renameSync(backupDir, destDir);
+            backupDir = null;
+            unloadExtensionFromCache(extId, destDir);
+            loadExtensions({ searchDirs: [realExtRoot] });
+          } catch (e) { }
+        }
+      }
+      return res.status(500).json({ error: `Extension "${extId}" was copied but failed to load; check server logs for details.` });
+    }
+    if (backupDir && fs.existsSync(backupDir)) {
+      try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch (e) { }
+      backupDir = null;
+    }
+
+    res.json({
+      success: true,
+      extension: {
+        id: loaded.id,
+        name: loaded.name,
+        version: loaded.version,
+        hasClient: Boolean(loaded.clientEntryPath),
+        hasServer: Boolean(loaded.hasServer),
+        hasMain: Boolean(loaded.hasMain),
+        removable: Boolean(loaded.removable),
+        enabled: loaded.enabled !== false
+      },
+      requiresRestartForMain: Boolean(manifest.mainEntry)
+    });
+  } catch (err) {
+    console.error('[API /api/extensions/install] Error:', err);
+    res.status(500).json({ error: `Failed to install add-on: ${err.message}` });
+  } finally {
+    try { if (tempZipPath && fs.existsSync(tempZipPath)) fs.unlinkSync(tempZipPath); } catch (e) { }
+    try { if (tempExtractDir && fs.existsSync(tempExtractDir)) fs.rmSync(tempExtractDir, { recursive: true, force: true }); } catch (e) { }
+    if (backupDir && fs.existsSync(backupDir)) {
+      try {
+        if (destDir && !fs.existsSync(destDir)) {
+          fs.renameSync(backupDir, destDir);
+        } else {
+          fs.rmSync(backupDir, { recursive: true, force: true });
+        }
+      } catch (e) { }
+    }
+  }
+});
+
+// POST /api/extensions/reload - Rescan and reload user-installed add-ons
+app.post('/api/extensions/reload', (req, res) => {
+  try {
+    for (const [id, ext] of Array.from(loadedExtensions.entries())) {
+      if (ext.removable) {
+        unloadExtensionFromCache(id);
+      }
+    }
+    loadExtensions();
+    const list = Array.from(loadedExtensions.values()).map(ext => ({
+      id: ext.id,
+      name: ext.name,
+      version: ext.version,
+      hasClient: Boolean(ext.clientEntryPath),
+      hasServer: Boolean(ext.hasServer),
+      hasMain: Boolean(ext.hasMain),
+      removable: Boolean(ext.removable),
+      enabled: ext.enabled !== false
+    }));
+    res.json({ success: true, extensions: list });
+  } catch (err) {
+    res.status(500).json({ error: `Failed to reload add-ons: ${err.message}` });
+  }
+});
+
+// DELETE /api/extensions/:extId - Remove a user-installed add-on from USERDATA_DIR/extensions
+app.delete('/api/extensions/:extId', (req, res) => {
+  const extId = req.params.extId;
+  if (!extId || typeof extId !== 'string' || !/^[a-z0-9-]+$/.test(extId) || path.basename(extId) !== extId) {
+    return res.status(400).json({ error: 'Invalid extension ID' });
+  }
+
+  const extRoot = path.join(USERDATA_DIR, 'extensions');
+  if (!fs.existsSync(extRoot)) {
+    return res.status(404).json({ error: 'Extension not found' });
+  }
+
+  const realExtRoot = fs.realpathSync(extRoot);
+  const targetDir = path.join(realExtRoot, extId);
+  if (!fs.existsSync(targetDir)) {
+    return res.status(404).json({ error: `User add-on "${extId}" not found` });
+  }
+
+  const realTarget = fs.realpathSync(targetDir);
+  if (!isPathInside(realTarget, realExtRoot) || realTarget === realExtRoot) {
+    return res.status(403).json({ error: 'Access denied: cannot delete extension outside user extensions folder' });
+  }
+
+  try {
+    unloadExtensionFromCache(extId);
+    fs.rmSync(realTarget, { recursive: true, force: true });
+    removeExtensionState(extId);
+    res.json({ success: true, removed: extId });
+  } catch (err) {
+    console.error('[API /api/extensions DELETE] Error:', err);
+    res.status(500).json({ error: `Failed to remove add-on: ${err.message}` });
+  }
+});
+
+// POST /api/extensions/:extId/enabled - Enable or disable an installed add-on without deleting it
+app.post('/api/extensions/:extId/enabled', (req, res) => {
+  const extId = req.params.extId;
+  if (!extId || typeof extId !== 'string' || !/^[a-z0-9-]+$/.test(extId) || path.basename(extId) !== extId) {
+    return res.status(400).json({ error: 'Invalid extension ID' });
+  }
+  if (!req.body || typeof req.body.enabled !== 'boolean') {
+    return res.status(400).json({ error: 'Request body must include boolean "enabled"' });
+  }
+
+  const existing = loadedExtensions.get(extId);
+  if (!existing) {
+    return res.status(404).json({ error: `Extension "${extId}" not found` });
+  }
+
+  try {
+    const nextEnabled = req.body.enabled;
+    const extDir = existing.extDir;
+    const hadMain = Boolean(existing.hasMain);
+    setExtensionEnabledState(extId, nextEnabled);
+    unloadExtensionFromCache(extId, extDir);
+    loadExtensions({ exactDirs: [extDir] });
+    const updated = loadedExtensions.get(extId);
+    res.json({
+      success: true,
+      id: extId,
+      enabled: updated ? updated.enabled !== false : nextEnabled,
+      extension: updated ? {
+        id: updated.id,
+        name: updated.name,
+        version: updated.version,
+        hasClient: Boolean(updated.clientEntryPath),
+        hasServer: Boolean(updated.hasServer),
+        hasMain: Boolean(updated.hasMain),
+        removable: Boolean(updated.removable),
+        enabled: updated.enabled !== false
+      } : null,
+      requiresRestartForMain: hadMain
+    });
+  } catch (err) {
+    console.error('[API /api/extensions/:extId/enabled] Error:', err);
+    res.status(500).json({ error: `Failed to update add-on state: ${err.message}` });
+  }
+});
+
+// GET /api/extensions/:extId/settings - Read persisted per-extension settings
+app.get('/api/extensions/:extId/settings', (req, res) => {
+  const extId = req.params.extId;
+  if (!extId || typeof extId !== 'string' || !/^[a-z0-9-]+$/.test(extId) || path.basename(extId) !== extId) {
+    return res.status(400).json({ error: 'Invalid extension ID' });
+  }
+  if (!loadedExtensions.has(extId)) {
+    return res.status(404).json({ error: `Extension "${extId}" not found` });
+  }
+  res.json({ id: extId, settings: getExtensionSettings(extId) });
+});
+
+// PUT /api/extensions/:extId/settings - Persist per-extension settings
+app.put('/api/extensions/:extId/settings', (req, res) => {
+  const extId = req.params.extId;
+  if (!extId || typeof extId !== 'string' || !/^[a-z0-9-]+$/.test(extId) || path.basename(extId) !== extId) {
+    return res.status(400).json({ error: 'Invalid extension ID' });
+  }
+  if (!loadedExtensions.has(extId)) {
+    return res.status(404).json({ error: `Extension "${extId}" not found` });
+  }
+  try {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ error: 'Request body must be a JSON object' });
+    }
+    let updatedSettings;
+    if (Object.prototype.hasOwnProperty.call(body, 'key')) {
+      if (typeof body.key !== 'string') {
+        return res.status(400).json({ error: 'Setting key must be a non-empty string' });
+      }
+      updatedSettings = setExtensionSetting(extId, body.key, body.value);
+    } else if (body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)) {
+      updatedSettings = setExtensionSettings(extId, body.settings);
+    } else {
+      return res.status(400).json({ error: 'Provide either { key, value } or { settings: { ... } }' });
+    }
+    res.json({ success: true, id: extId, settings: updatedSettings });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 // GET /api/ext/:extId/client.js - Serve validated clientEntry file
@@ -571,8 +1170,8 @@ app.get('/api/ext/:extId/client.js', (req, res) => {
   }
 
   const ext = loadedExtensions.get(extId);
-  if (!ext || !ext.clientEntryPath) {
-    return res.status(404).json({ error: 'Extension client script not found' });
+  if (!ext || !ext.clientEntryPath || ext.enabled === false) {
+    return res.status(404).json({ error: 'Extension client script not found or disabled' });
   }
 
   try {
@@ -2868,6 +3467,7 @@ module.exports = {
   scanForImages,
   clearLoadedExtensions: () => {
     loadedExtensions.clear();
+    extensionAllowedFoldersByExt.clear();
     extensionAllowedFolders.clear();
   }
 };
