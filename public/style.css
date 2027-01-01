@@ -11484,4 +11484,16 @@ body.is-electron.is-mac .session-header {
   background: rgba(0, 0, 0, 0.06);
 }
 
+.ext-deck-tab-view {
+  width: 100%;
+  min-height: calc(100vh - 210px);
+  display: flex;
+  flex-direction: column;
+}
+
+.ext-deck-tab-view.hidden {
+  display: none;
+}
+
+
 

@@ -3,9 +3,11 @@ const ExtensionHost = {
   toolbarActions: new Map(),
   panels: new Map(),
   stageModes: new Map(),
+  deckTabs: new Map(),
   shortcuts: [],
   loadedScriptIds: new Set(),
   activeStageModeId: null,
+  activeDeckTabId: null,
   eventListeners: new Map(),
   extensionResources: new Map(),
   _settingsCache: new Map(),
@@ -18,6 +20,7 @@ const ExtensionHost = {
         toolbarActionIds: new Set(),
         panelIds: new Set(),
         stageModeIds: new Set(),
+        deckTabIds: new Set(),
         unloadCallbacks: new Set()
       });
     }
@@ -140,6 +143,14 @@ const ExtensionHost = {
       registerToolbarAction: (action) => this.registerToolbarAction(action, ownerId),
       registerPanel: (panel) => this.registerPanel(panel, ownerId),
       registerStageMode: (mode) => this.registerStageMode(mode, ownerId),
+      registerDeckTab: (tab) => this.registerDeckTab(tab, ownerId),
+      activateDeckTab: (id) => {
+        if (typeof UI !== 'undefined' && typeof UI.switchDeckTab === 'function') {
+          UI.switchDeckTab(`ext:${id}`);
+        } else {
+          this.activateDeckTab(id);
+        }
+      },
       enterStageMode: (id, context = {}) => this.enterStageMode(id, context),
       exitStageMode: () => this.exitStageMode(),
       getStageModes: () => Array.from(this.stageModes.values()).map(m => ({ id: m.id, label: m.label, extId: m.extId })),
@@ -314,6 +325,30 @@ const ExtensionHost = {
       }
       if (stageChanged) {
         this.renderStageModePicker();
+      }
+
+      if (rec.deckTabIds && rec.deckTabIds.size > 0) {
+        let wasActiveExtTab = false;
+        for (const tabId of rec.deckTabIds) {
+          const entry = this.deckTabs.get(tabId);
+          if (this.activeDeckTabId === tabId) {
+            wasActiveExtTab = true;
+            if (entry && entry.onDeactivate) {
+              try { entry.onDeactivate(); } catch (e) {}
+            }
+            this.activeDeckTabId = null;
+          }
+          if (entry && entry.btnEl && entry.btnEl.parentNode && typeof entry.btnEl.parentNode.removeChild === 'function') {
+            entry.btnEl.parentNode.removeChild(entry.btnEl);
+          }
+          if (entry && entry.viewEl && entry.viewEl.parentNode && typeof entry.viewEl.parentNode.removeChild === 'function') {
+            entry.viewEl.parentNode.removeChild(entry.viewEl);
+          }
+          this.deckTabs.delete(tabId);
+        }
+        if (wasActiveExtTab && typeof UI !== 'undefined' && typeof UI.switchDeckTab === 'function') {
+          UI.switchDeckTab('study');
+        }
       }
     }
 
@@ -721,6 +756,154 @@ const ExtensionHost = {
 
     this.activeStageModeId = null;
     this.renderStageModePicker();
+  },
+
+  registerDeckTab(tab, extId = '__anonymous__') {
+    if (!tab || typeof tab !== 'object') {
+      console.warn('[Extensions] registerDeckTab: invalid tab configuration');
+      return null;
+    }
+    const { id, label, title, iconSvg, mount, onActivate, onDeactivate } = tab;
+    if (!id || typeof id !== 'string') {
+      console.warn('[Extensions] registerDeckTab: missing tab id');
+      return null;
+    }
+
+    const ownerId = this._resolveCurrentExtId(extId);
+    const escFn = (typeof UI !== 'undefined' && UI._esc) ? UI._esc : _escapeHtml;
+
+    const existing = this.deckTabs.get(id);
+    if (existing) {
+      if (existing.btnEl && existing.btnEl.parentNode && typeof existing.btnEl.parentNode.removeChild === 'function') {
+        existing.btnEl.parentNode.removeChild(existing.btnEl);
+      }
+      if (existing.viewEl && existing.viewEl.parentNode && typeof existing.viewEl.parentNode.removeChild === 'function') {
+        existing.viewEl.parentNode.removeChild(existing.viewEl);
+      }
+    }
+
+    let btnEl = null;
+    let viewEl = null;
+    if (typeof document !== 'undefined') {
+      const tabsBar = typeof document.querySelector === 'function' ? document.querySelector('.deck-mode-tabs-bar') : null;
+      const deckDetail = document.getElementById('view-deck-detail');
+
+      if (tabsBar) {
+        btnEl = document.createElement('button');
+        btnEl.type = 'button';
+        btnEl.id = `tab-btn-ext-${escFn(id)}`;
+        btnEl.className = 'deck-mode-tab ext-deck-tab';
+        if (typeof btnEl.setAttribute === 'function') {
+          btnEl.setAttribute('role', 'tab');
+          btnEl.setAttribute('aria-selected', 'false');
+          btnEl.setAttribute('aria-controls', `deck-view-ext-${escFn(id)}`);
+        }
+        if (btnEl.dataset) {
+          btnEl.dataset.extId = ownerId;
+          btnEl.dataset.extTabId = id;
+        }
+        btnEl.title = title || label || id;
+        const iconMarkup = (iconSvg && typeof iconSvg === 'string')
+          ? `<span class="tab-icon">${iconSvg}</span>`
+          : '';
+        btnEl.innerHTML = `${iconMarkup}<span>${escFn(label || id)}</span>`;
+        btnEl.addEventListener('click', () => {
+          if (typeof UI !== 'undefined' && typeof UI.switchDeckTab === 'function') {
+            UI.switchDeckTab(`ext:${id}`);
+          } else {
+            this.activateDeckTab(id);
+          }
+        });
+        if (typeof tabsBar.appendChild === 'function') tabsBar.appendChild(btnEl);
+      }
+
+      if (deckDetail) {
+        viewEl = document.createElement('div');
+        viewEl.id = `deck-view-ext-${escFn(id)}`;
+        viewEl.className = 'deck-tab-view ext-deck-tab-view hidden';
+        if (typeof viewEl.setAttribute === 'function') {
+          viewEl.setAttribute('role', 'tabpanel');
+          viewEl.setAttribute('aria-labelledby', `tab-btn-ext-${escFn(id)}`);
+        }
+        if (viewEl.dataset) {
+          viewEl.dataset.extId = ownerId;
+          viewEl.dataset.extTabId = id;
+        }
+        if (typeof deckDetail.appendChild === 'function') deckDetail.appendChild(viewEl);
+      }
+    }
+
+    const entry = {
+      id,
+      extId: ownerId,
+      label: label || id,
+      btnEl,
+      viewEl,
+      onActivate: typeof onActivate === 'function' ? onActivate : null,
+      onDeactivate: typeof onDeactivate === 'function' ? onDeactivate : null
+    };
+    this.deckTabs.set(id, entry);
+    this._ensureExtRecord(ownerId).deckTabIds.add(id);
+
+    if (viewEl && typeof mount === 'function') {
+      try {
+        mount(viewEl);
+      } catch (err) {
+        console.warn(`[Extensions] Error mounting deck tab '${id}':`, err);
+      }
+    }
+    return entry;
+  },
+
+  deactivateDeckTabs() {
+    for (const [tabId, entry] of this.deckTabs.entries()) {
+      const wasActive = this.activeDeckTabId === tabId;
+      if (entry.btnEl) {
+        if (entry.btnEl.classList) entry.btnEl.classList.remove('active');
+        if (typeof entry.btnEl.setAttribute === 'function') entry.btnEl.setAttribute('aria-selected', 'false');
+      }
+      if (entry.viewEl && entry.viewEl.classList) {
+        entry.viewEl.classList.add('hidden');
+        entry.viewEl.classList.remove('active');
+      }
+      if (wasActive && entry.onDeactivate) {
+        try {
+          entry.onDeactivate();
+        } catch (err) {
+          console.warn(`[Extensions] Error deactivating deck tab '${tabId}':`, err);
+        }
+      }
+    }
+    this.activeDeckTabId = null;
+  },
+
+  activateDeckTab(tabId) {
+    const target = this.deckTabs.get(tabId);
+    if (!target) return false;
+    if (this.activeDeckTabId && this.activeDeckTabId !== tabId) {
+      this.deactivateDeckTabs();
+    }
+    for (const [id, entry] of this.deckTabs.entries()) {
+      const isTarget = id === tabId;
+      if (entry.btnEl) {
+        if (entry.btnEl.classList) entry.btnEl.classList.toggle('active', isTarget);
+        if (typeof entry.btnEl.setAttribute === 'function') entry.btnEl.setAttribute('aria-selected', String(isTarget));
+      }
+      if (entry.viewEl && entry.viewEl.classList) {
+        entry.viewEl.classList.toggle('hidden', !isTarget);
+        entry.viewEl.classList.toggle('active', isTarget);
+      }
+    }
+    const alreadyActive = this.activeDeckTabId === tabId;
+    this.activeDeckTabId = tabId;
+    if (!alreadyActive && target.onActivate && target.viewEl) {
+      try {
+        target.onActivate(target.viewEl);
+      } catch (err) {
+        console.warn(`[Extensions] Error activating deck tab '${tabId}':`, err);
+      }
+    }
+    return true;
   },
 
   registerShortcut(shortcut, extId = '__anonymous__') {

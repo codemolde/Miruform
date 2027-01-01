@@ -90,6 +90,26 @@ api.getStageModes();       // [{ id, label, extId }, ...]
 api.getActiveStageMode();  // active mode id or null
 ```
 
+### Deck Mode Tabs (Alongside Study & Reference Board)
+
+Register a dedicated top-level tab right alongside **Study (SRS)** and **Reference Board** inside a deck's segmented tabs bar (instead of putting buttons in the session tools dock):
+
+```js
+api.registerDeckTab({
+  id: 'my-tab',
+  label: '3D Viewer',
+  title: '3D Reference Viewer',
+  iconSvg: '<svg width="14" height="14" viewBox="0 0 24 24">...</svg>',
+  mount: (viewEl) => { /* optional one-time setup */ },
+  onActivate: (viewEl) => { /* mount / resume when user opens tab */ },
+  onDeactivate: () => { /* pause / dispose when user switches away */ }
+});
+
+api.activateDeckTab('my-tab');
+```
+
+Tabs are automatically removed on `unloadExtension` (switching cleanly back to **Study (SRS)** if active).
+
 ### Keyboard Shortcuts
 
 Shortcuts are scoped to your `extId` and automatically deduplicated by `(extId, key, shift, ctrlOrCmd)` on hot reload, then removed on unload.
@@ -174,7 +194,7 @@ module.exports = {
 ```
 
 **Server `api` surface:**
-- `api.registerRoute(method, subPath, handler)` — supports `'GET'`, `'POST'`, `'DELETE'`.
+- `api.registerRoute(method, subPath, handler)` — supports `'GET'`, `'POST'`, `'PUT'`, `'PATCH'`, `'DELETE'`.
 - `api.registerAllowedFolder(dirPath)` — grants read-only image serving for `dirPath`; tracked per `extId` and revoked on disable/unload.
 - `api.getSetting(key, defaultValue)` — synchronous read from `state.json`.
 - `api.setSetting(key, value)` — synchronous atomic write to `state.json`.

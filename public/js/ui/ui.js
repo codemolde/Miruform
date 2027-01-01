@@ -4084,10 +4084,15 @@ const UI = {
       }
     }
 
-    this.activeDeckTab = tab === 'board' ? 'board' : 'study';
-    const isStudy = this.activeDeckTab === 'study';
+    const isExtTab = typeof tab === 'string' && tab.startsWith('ext:');
+    const extTabId = isExtTab ? tab.slice(4) : null;
+    const validExtTab = isExtTab && typeof ExtensionHost !== 'undefined' && ExtensionHost.deckTabs && ExtensionHost.deckTabs.has(extTabId);
 
-    if (isStudy && this.boardState) {
+    this.activeDeckTab = validExtTab ? tab : (tab === 'board' ? 'board' : 'study');
+    const isStudy = this.activeDeckTab === 'study';
+    const isBoard = this.activeDeckTab === 'board';
+
+    if (!isBoard && this.boardState) {
       this.boardState.stopSlideshow();
       const select = document.getElementById('select-board-slide-interval');
       if (select) select.value = '0';
@@ -4106,17 +4111,31 @@ const UI = {
       btnStudy.setAttribute('aria-selected', String(isStudy));
     }
     if (btnBoard) {
-      btnBoard.classList.toggle('active', !isStudy);
-      btnBoard.setAttribute('aria-selected', String(!isStudy));
+      btnBoard.classList.toggle('active', isBoard);
+      btnBoard.setAttribute('aria-selected', String(isBoard));
     }
     if (viewStudy) {
       viewStudy.classList.toggle('hidden', !isStudy);
     }
     if (viewBoard) {
-      viewBoard.classList.toggle('hidden', isStudy);
+      viewBoard.classList.toggle('hidden', !isBoard);
     }
 
-    if (!isStudy) {
+    if (validExtTab) {
+      if (typeof FlashRecallManager !== 'undefined') {
+        FlashRecallManager.reset();
+      }
+      this.clearBlurOverlay(true);
+      TimerManager.stop();
+      ExtensionHost.activateDeckTab(extTabId);
+      return;
+    }
+
+    if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.deactivateDeckTabs === 'function') {
+      ExtensionHost.deactivateDeckTabs();
+    }
+
+    if (isBoard) {
       if (typeof FlashRecallManager !== 'undefined') {
         FlashRecallManager.reset();
       }

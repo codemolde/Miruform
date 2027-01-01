@@ -620,11 +620,11 @@ function loadExtensions(options = {}) {
           const api = {
             registerRoute: (method, subPath, handler) => {
               if (typeof method !== 'string') {
-                throw new TypeError('HTTP method must be a string (GET, POST, DELETE)');
+                throw new TypeError('HTTP method must be a string (GET, POST, PUT, PATCH, DELETE)');
               }
               const httpMethod = method.toUpperCase();
-              if (!['GET', 'POST', 'DELETE'].includes(httpMethod)) {
-                throw new Error(`Unsupported HTTP method: ${method}. Allowed: GET, POST, DELETE`);
+              if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(httpMethod)) {
+                throw new Error(`Unsupported HTTP method: ${method}. Allowed: GET, POST, PUT, PATCH, DELETE`);
               }
               if (typeof handler !== 'function') {
                 throw new TypeError('Route handler must be a function');

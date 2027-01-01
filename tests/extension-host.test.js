@@ -1606,4 +1606,117 @@ test('Extension Host Test Suite', async (t) => {
     ExtensionHost.emit('rate', { difficulty: 'hard' });
     assert.equal(eventsSeen.length, 5);
   });
+
+  await t.test('15. ExtensionHost registerDeckTab mounts alongside Study & Reference tabs and cleans up on unload', () => {
+    const elementsById = new Map();
+    const makeEl = (tag, id = '') => {
+      const classes = new Set();
+      const attrs = {};
+      const listeners = {};
+      const el = {
+        tagName: tag.toUpperCase(),
+        id,
+        className: '',
+        dataset: {},
+        children: [],
+        parentNode: null,
+        innerHTML: '',
+        classList: {
+          add: (...c) => c.forEach(x => classes.add(x)),
+          remove: (...c) => c.forEach(x => classes.delete(x)),
+          toggle: (c, force) => {
+            if (force === undefined) return classes.has(c) ? classes.delete(c) : classes.add(c);
+            if (force) classes.add(c); else classes.delete(c);
+          },
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: (k, v) => { attrs[k] = String(v); },
+        getAttribute: (k) => attrs[k],
+        addEventListener: (ev, fn) => {
+          if (!listeners[ev]) listeners[ev] = [];
+          listeners[ev].push(fn);
+        },
+        click: () => (listeners.click || []).forEach(fn => fn({})),
+        appendChild: (child) => {
+          child.parentNode = el;
+          el.children.push(child);
+          if (child.id) elementsById.set(child.id, child);
+          return child;
+        },
+        removeChild: (child) => {
+          const idx = el.children.indexOf(child);
+          if (idx >= 0) el.children.splice(idx, 1);
+          child.parentNode = null;
+          if (child.id) elementsById.delete(child.id);
+        }
+      };
+      if (id) elementsById.set(id, el);
+      return el;
+    };
+
+    const tabsBar = makeEl('div', 'tabs-bar');
+    const deckDetail = makeEl('div', 'view-deck-detail');
+    const mockDocument = {
+      body: makeEl('body'),
+      currentScript: { dataset: { extensionId: 'atelier-3d-viewer' } },
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elementsById.get(id) || null,
+      querySelector: (sel) => (sel === '.deck-mode-tabs-bar' ? tabsBar : null),
+      querySelectorAll: () => []
+    };
+
+    const switchedTabs = [];
+    const extHostCode = fs.readFileSync(path.join(__dirname, '../public/js/extensions/extension-host.js'), 'utf8');
+    const sandbox = {
+      window: {},
+      document: mockDocument,
+      console,
+      UI: {
+        _esc: (s) => String(s),
+        switchDeckTab: (tab) => {
+          switchedTabs.push(tab);
+          if (tab.startsWith('ext:')) {
+            sandbox.module.exports.ExtensionHost.activateDeckTab(tab.slice(4));
+          } else {
+            sandbox.module.exports.ExtensionHost.deactivateDeckTabs();
+          }
+        }
+      },
+      _escapeHtml: (s) => String(s),
+      module: { exports: {} }
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(extHostCode, sandbox);
+    const { ExtensionHost, StudioExtensions } = sandbox.module.exports;
+
+    let activated = 0;
+    let deactivated = 0;
+    StudioExtensions.registerFeature((api) => {
+      api.registerDeckTab({
+        id: 'atelier-3d',
+        label: '3D Viewer',
+        onActivate: () => { activated++; },
+        onDeactivate: () => { deactivated++; }
+      });
+    });
+
+    assert.equal(tabsBar.children.length, 1, 'Tab button appended to .deck-mode-tabs-bar');
+    assert.equal(deckDetail.children.length, 1, 'Tab panel appended to #view-deck-detail');
+    assert.equal(tabsBar.children[0].id, 'tab-btn-ext-atelier-3d');
+
+    // Click tab activates it
+    tabsBar.children[0].click();
+    assert.equal(ExtensionHost.activeDeckTabId, 'atelier-3d');
+    assert.equal(activated, 1);
+    assert.equal(tabsBar.children[0].classList.contains('active'), true);
+    assert.equal(deckDetail.children[0].classList.contains('hidden'), false);
+
+    // Unloading extension deactivates, removes DOM nodes, and falls back to Study tab
+    ExtensionHost.unloadExtension('atelier-3d-viewer');
+    assert.equal(deactivated, 1);
+    assert.equal(ExtensionHost.deckTabs.size, 0);
+    assert.equal(tabsBar.children.length, 0);
+    assert.equal(deckDetail.children.length, 0);
+    assert.equal(switchedTabs[switchedTabs.length - 1], 'study');
+  });
 });

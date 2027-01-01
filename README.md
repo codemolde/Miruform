@@ -158,16 +158,20 @@ spctl --assess --type execute -v "dist/mac-arm64/Miruform.app"
 npm run dist:win
 ```
 
-### Extension Ecosystem
+### Add-ons & Extension Ecosystem
 
-Miruform includes a decoupled extension discovery hook. Optional add-ons can be placed inside:
+Miruform includes a built-in **Add-ons** manager in the top bar for installing, hot-reloading, enabling/disabling, and removing local add-ons (from a folder containing `manifest.json` or a `.zip` package). Add-ons are stored under:
 ```
 userdata/extensions/<extension-name>/
 ```
-Each extension provides a `manifest.json` declaring its entries. The host loads extensions with strict process boundaries:
-- Frontend plugins load as same-origin scripts under Content Security Policy (`script-src 'self'`).
-- Backend API routes mount strictly under `/api/ext/<id>/*` guarded by the Origin Gate and Host Header middleware.
-- Desktop capabilities interface through prefixed Electron IPC channels (`ext:<id>:<channel>`).
+
+- **Frontend (`clientEntry`)**: Add toolbar buttons (optionally inside the `tonal`, `critique`, or `canvas` dock categories), modal panels, custom **deck mode tabs** alongside *Study (SRS)* and *Reference Board* (`registerDeckTab`), custom **stage modes** with a built-in floating switcher pill (`registerStageMode`), deduplicated shortcuts, persisted per-add-on settings, and lifecycle hooks (`onDeckOpen`, `onSessionStart`, `onCardChange`, `onRate`, `onSessionEnd`, `onUnload`). Scripts load from same-origin routes under Content Security Policy (`script-src 'self'`).
+- **Backend (`serverEntry`)**: Mount `GET`, `POST`, `PUT`, `PATCH`, and `DELETE` routes strictly under `/api/ext/<id>/*` (guarded by the Origin Gate and Host Header middleware), read/write persisted settings, and register revocable read-only image folders via `registerAllowedFolder`.
+- **Desktop (`mainEntry`)**: Register native menu items under **Add-ons** and scoped Electron IPC handlers (`ext:<id>:<channel>`) callable from the renderer via `api.invokeMain(...)`.
+
+> **Trusted add-ons only:** Installed add-ons run directly in the studio process with full local privileges—only install code you wrote or trust.
+
+See [docs/ADDONS_API.md](docs/ADDONS_API.md) for the full developer guide, [examples/addon-template](examples/addon-template) for a starter template, and [examples/chromatic-value-filter](examples/chromatic-value-filter) for a sample optical filter add-on.
 
 ---
 
