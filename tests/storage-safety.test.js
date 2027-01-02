@@ -199,6 +199,17 @@ test('Frontend Storage & Backup Safety', async (t) => {
     // 2. Call syncToDisk() directly while _isDiskLoaded is false and user has data
     await Storage.syncToDisk();
     assert.equal(postSyncCalled, false, 'syncToDisk refused to write because _isDiskLoaded is false and data exists');
+
+    // 3. Also refuse when _isDiskLoaded is false and memory is completely empty or history-only
+    Storage._decks = [];
+    Storage._cards = {};
+    Storage._history = {};
+    await Storage.syncToDisk();
+    assert.equal(postSyncCalled, false, 'syncToDisk refused to write empty state before disk load');
+
+    Storage._history = { d1: { '2026-11-23': { new: 1, review: 0, total: 1 } } };
+    await Storage.syncToDisk();
+    assert.equal(postSyncCalled, false, 'syncToDisk refused to write history-only state before disk load');
   });
 
   await t.test('2. Keepalive is only used inside visibilitychange / beforeunload; 3 failures show warning chip (MOCKED)', async () => {
@@ -253,6 +264,14 @@ test('Frontend Storage & Backup Safety', async (t) => {
     assert.equal(fetchRequests.length, 1);
     assert.equal(fetchRequests[0].opts.keepalive, true, 'beforeunload uses keepalive: true');
 
+    // Oversized (>60 KB) visibilitychange/beforeunload payload drops keepalive to avoid Chromium's 64 KB cap
+    fetchRequests = [];
+    Storage._decks = [{ id: 'd_big', note: 'x'.repeat(70 * 1024) }];
+    mockWindow.dispatchEvent('beforeunload');
+    assert.equal(fetchRequests.length, 1);
+    assert.equal(fetchRequests[0].opts.keepalive, undefined, 'Oversized beforeunload omits keepalive');
+    Storage._decks = [{ id: 'd1' }];
+
     // Test 3 consecutive failures trigger persistent warning chip
     shouldFail = true;
     for (let i = 0; i < 2; i++) {
@@ -270,6 +289,7 @@ test('Frontend Storage & Backup Safety', async (t) => {
     const { mockDocument, mockWindow, mockLocalStorage } = setupMockBrowser();
 
     let flushedPayload = null;
+    let flushedOpts = null;
     let quitCallback = null;
     let ackSent = false;
 
@@ -282,6 +302,7 @@ test('Frontend Storage & Backup Safety', async (t) => {
     const mockFetch = async (url, opts = {}) => {
       if (url === '/api/sync' && opts.method === 'POST') {
         flushedPayload = JSON.parse(opts.body);
+        flushedOpts = opts;
         return { ok: true, json: async () => ({ success: true, lastSaved: new Date().toISOString() }) };
       }
       return { ok: true, json: async () => ({}) };
@@ -301,14 +322,15 @@ test('Frontend Storage & Backup Safety', async (t) => {
     Storage._bindUnloadListeners();
     assert.ok(quitCallback, 'Registered onBeforeQuit listener');
 
-    // Simulate pending change before quit
-    Storage._decks = [{ id: 'd1', name: 'Modified Before Quit' }];
+    // Simulate large (>64 KB) pending change before quit
+    Storage._decks = [{ id: 'd1', name: 'Modified Before Quit', note: 'y'.repeat(75 * 1024) }];
 
     // Trigger quit
     await quitCallback();
 
     assert.ok(flushedPayload, 'Pending change was flushed to disk during quit');
     assert.equal(flushedPayload.decks[0].name, 'Modified Before Quit');
+    assert.equal(flushedOpts.keepalive, undefined, 'onBeforeQuit uses plain fetch without keepalive');
   });
 
   await t.test('4. Backup import validates shape and shows confirmation with deck/card counts (MOCKED)', async () => {
@@ -682,5 +704,279 @@ test('Frontend Storage & Backup Safety', async (t) => {
       delete require.cache[require.resolve('../server.js')];
       try { fs.rmSync(tempUserDir, { recursive: true, force: true }); } catch (e) {}
     }
+  });
+
+  await t.test('8. Deleting a non-last deck with history confirms and passes confirmReplace when clearing all cards/history (MOCKED)', async () => {
+    const { mockDocument, mockWindow, mockLocalStorage } = setupMockBrowser();
+    const vm = require('node:vm');
+
+    let lastConfirmMsg = null;
+    let confirmChoice = false;
+    mockWindow.confirm = (msg) => {
+      lastConfirmMsg = msg;
+      return confirmChoice;
+    };
+
+    const syncPayloads = [];
+    const mockFetch = async (url, opts = {}) => {
+      if (url === '/api/sync' && opts.method === 'POST') {
+        syncPayloads.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ success: true, lastSaved: new Date().toISOString() }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    };
+
+    const context = {
+      window: mockWindow,
+      document: mockDocument,
+      localStorage: mockLocalStorage,
+      navigator: { userAgent: 'test-agent' },
+      location: { search: '' },
+      fetch: mockFetch,
+      console,
+      setTimeout,
+      clearTimeout,
+      Date: global.Date
+    };
+    context.window.document = mockDocument;
+    context.window.localStorage = mockLocalStorage;
+    context.window.fetch = mockFetch;
+    vm.createContext(context);
+    const { Storage, DeckManager, CardManager, ReviewHistory } = vm.runInContext(
+      appJsCode + '\n;({ Storage, DeckManager, CardManager, ReviewHistory })',
+      context
+    );
+
+    Storage._isDiskLoaded = true;
+    DeckManager.decks = [
+      { id: 'd_studied', name: 'Studied Deck', folderPath: '/tmp/a' },
+      { id: 'd_empty', name: 'Empty Deck', folderPath: '/tmp/b' }
+    ];
+    CardManager.cards = { d_studied: { c1: { id: 'c1' }, c2: { id: 'c2' } } };
+    ReviewHistory.history = { d_studied: { '2026-11-23': { new: 2, review: 0, total: 2 } } };
+
+    // Cancel preserves deck, cards, and history
+    confirmChoice = false;
+    assert.equal(DeckManager.delete('d_studied'), false);
+    assert.ok(lastConfirmMsg.includes('Studied Deck'));
+    assert.ok(lastConfirmMsg.includes('2 card(s)'));
+    assert.ok(lastConfirmMsg.includes('1 history day(s)'));
+    assert.equal(DeckManager.decks.length, 2);
+    assert.equal(Object.keys(ReviewHistory.history).length, 1);
+
+    // Confirm removes deck and triggers confirmReplace: true since remaining cards & history hit 0
+    confirmChoice = true;
+    assert.equal(DeckManager.delete('d_studied'), true);
+    assert.equal(DeckManager.decks.length, 1);
+    assert.equal(Object.keys(CardManager.cards).length, 0);
+    assert.equal(Object.keys(ReviewHistory.history).length, 0);
+    assert.ok(syncPayloads.length > 0);
+    assert.equal(syncPayloads[syncPayloads.length - 1].confirmReplace, true);
+  });
+
+  await t.test('9. migrateLegacyPathCards merges attempts without 15-item cap and deduplicates (MOCKED)', () => {
+    const { mockDocument, mockWindow, mockLocalStorage } = setupMockBrowser();
+    const vm = require('node:vm');
+
+    const context = {
+      window: mockWindow,
+      document: mockDocument,
+      localStorage: mockLocalStorage,
+      navigator: { userAgent: 'test-agent' },
+      location: { search: '' },
+      console,
+      setTimeout,
+      clearTimeout,
+      Date: global.Date
+    };
+    vm.createContext(context);
+    const { CardManager } = vm.runInContext(
+      appJsCode + '\n;({ CardManager })',
+      context
+    );
+
+    const oldAttempts = Array.from({ length: 12 }, (_, i) => ({
+      id: `old_${i}`,
+      date: `2026-11-${String(i + 1).padStart(2, '0')}`,
+      rating: 'good',
+      sketchUrl: `/api/sketch/old_${i}.png`
+    }));
+    const newAttempts = [
+      oldAttempts[11], // duplicate should be deduped
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `new_${i}`,
+        date: `2026-12-${String(i + 1).padStart(2, '0')}`,
+        rating: 'easy',
+        sketchUrl: `/api/sketch/new_${i}.png`
+      }))
+    ];
+
+    CardManager.cards = {
+      d1: {
+        '/refs/pose.png': {
+          imageId: '/refs/pose.png',
+          reviewCount: 4,
+          lapses: 3,
+          firstReviewDate: '2026-10-01',
+          tags: ['gesture'],
+          attempts: oldAttempts
+        },
+        ch_abc123: {
+          imageId: 'ch_abc123',
+          reviewCount: 2,
+          lapses: 1,
+          firstReviewDate: '2026-11-15',
+          tags: ['anatomy'],
+          attempts: newAttempts
+        }
+      }
+    };
+
+    const migrated = CardManager.migrateLegacyPathCards('d1', [
+      { id: 'ch_abc123', path: '/refs/pose.png', name: 'pose.png' }
+    ]);
+    assert.equal(migrated, 1);
+    const merged = CardManager.cards.d1.ch_abc123;
+    assert.equal(merged.attempts.length, 22, 'Preserves all 22 unique attempts without slicing to 15');
+    assert.equal(merged.firstReviewDate, '2026-10-01', 'Preserves earliest firstReviewDate');
+    assert.equal(merged.lapses, 3, 'Preserves max lapses');
+  });
+
+  await t.test('10. CardManager.addAttempt() preserves more than 15 live attempts without dropping oldest (MOCKED)', async () => {
+    const vm = require('vm');
+    const { mockDocument, mockWindow, mockLocalStorage } = setupMockBrowser();
+
+    const context = {
+      window: mockWindow,
+      document: mockDocument,
+      localStorage: mockLocalStorage,
+      navigator: { userAgent: 'test-agent' },
+      location: { search: '' },
+      console,
+      setTimeout,
+      clearTimeout,
+      Date: global.Date,
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) })
+    };
+    vm.createContext(context);
+    const { CardManager } = vm.runInContext(
+      appJsCode + '\n;({ CardManager })',
+      context
+    );
+
+    CardManager.cards = {};
+    for (let i = 1; i <= 20; i++) {
+      await CardManager.addAttempt('d1', 'ch_repeat', {
+        id: `att_${i}`,
+        date: `2026-12-${String(i).padStart(2, '0')}`,
+        rating: 'good',
+        sketchUrl: `/api/sketch/sk_${i}.png`
+      });
+    }
+
+    const card = CardManager.cards.d1.ch_repeat;
+    assert.equal(card.attempts.length, 20, 'All 20 live attempts are preserved');
+    assert.equal(card.attempts[0].id, 'att_1', 'Oldest attempt is not shifted off');
+    assert.equal(card.attempts[19].id, 'att_20', 'Newest attempt is preserved');
+  });
+
+  await t.test('11. Backup restore prompt shows history-day counts and restores bundled sketches (MOCKED)', async () => {
+    const vm = require('vm');
+    const { mockDocument, mockWindow, mockLocalStorage } = setupMockBrowser();
+
+    // Create required backup DOM elements
+    const listeners = {};
+    const makeBtn = (id) => {
+      const el = {
+        id,
+        textContent: '',
+        value: '',
+        classList: { add() {}, remove() {} },
+        addEventListener(type, fn) { listeners[id] = listeners[id] || {}; listeners[id][type] = fn; },
+        click() { if (listeners[id]?.click) listeners[id].click(); }
+      };
+      return el;
+    };
+    const domMap = {
+      'modal-backup': makeBtn('modal-backup'),
+      'btn-export-data': makeBtn('btn-export-data'),
+      'btn-import-data': makeBtn('btn-import-data'),
+      'backup-file-input': makeBtn('backup-file-input'),
+      'backup-status': makeBtn('backup-status'),
+      'btn-close-backup': makeBtn('btn-close-backup'),
+      'btn-close-backup-x': makeBtn('btn-close-backup-x')
+    };
+    const origGetById = mockDocument.getElementById;
+    mockDocument.getElementById = (id) => domMap[id] || origGetById(id);
+
+    const confirmMessages = [];
+    mockWindow.confirm = (msg) => {
+      confirmMessages.push(msg);
+      return true;
+    };
+
+    let syncPayload = null;
+    let restoredSketchesPayload = null;
+    const mockFetch = async (url, opts = {}) => {
+      if (url === '/api/sync' && opts.method === 'POST') {
+        syncPayload = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ success: true, lastSaved: '2027-01-02T00:00:00Z' }) };
+      }
+      if (url === '/api/sketches/restore' && opts.method === 'POST') {
+        restoredSketchesPayload = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ success: true, restored: Object.keys(restoredSketchesPayload.sketches).length, skipped: 0 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const incomingBackup = {
+      version: 2,
+      decks: [{ id: 'd_new', name: 'New Deck', folderPath: '/refs/new' }],
+      cards: { d_new: { c1: { imageId: 'c1', attempts: [{ date: '2027-01-01', rating: 'good', sketchUrl: '/api/sketch/sk_abc123.png' }] } } },
+      history: {},
+      sketches: { 'sk_abc123.png': 'data:image/png;base64,iVBORw0KGgo=' }
+    };
+
+    const context = {
+      window: mockWindow,
+      document: mockDocument,
+      localStorage: mockLocalStorage,
+      navigator: { userAgent: 'test-agent' },
+      location: { search: '' },
+      fetch: mockFetch,
+      console,
+      setTimeout: (fn) => fn,
+      clearTimeout,
+      Date: global.Date,
+      FileReader: class {
+        readAsText() {
+          this.onload({ target: { result: JSON.stringify(incomingBackup) } });
+        }
+      }
+    };
+    vm.createContext(context);
+    const { UI, Storage, ReviewHistory } = vm.runInContext(
+      appJsCode + '\n;({ UI, Storage, ReviewHistory })',
+      context
+    );
+
+    Storage._decks = [{ id: 'd1', name: 'Existing' }];
+    Storage._cards = { d1: { a: { imageId: 'a' } } };
+    Storage._history = { d1: { '2026-12-01': { new: 1, review: 2 }, '2026-12-02': { new: 0, review: 3 } } };
+    ReviewHistory.history = Storage._history;
+    UI.showToast = () => {};
+    UI.showDeckList = () => {};
+
+    UI.bindBackupEvents();
+    await listeners['backup-file-input'].change({ target: { files: [{ name: 'backup.json' }] } });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(confirmMessages.length, 1, 'Confirmation prompt was shown');
+    assert.match(confirmMessages[0], /2 history day\(s\)/, 'Shows current history-day count');
+    assert.match(confirmMessages[0], /0 history day\(s\)/, 'Shows incoming history-day count');
+    assert.match(confirmMessages[0], /1 bundled sketch image/, 'Mentions bundled sketches');
+    assert.match(confirmMessages[0], /Warning: This backup has 0 study history days/, 'Warns when incoming backup clears existing history');
+    assert.ok(syncPayload && syncPayload.confirmReplace === true, 'Calls POST /api/sync with confirmReplace: true');
+    assert.ok(restoredSketchesPayload && restoredSketchesPayload.sketches['sk_abc123.png'], 'Restores bundled sketches via POST /api/sketches/restore');
   });
 });

@@ -70,7 +70,8 @@ const Storage = {
     if (this._unloadListenersBound) return;
     this._unloadListenersBound = true;
 
-    // keepalive: true only inside the visibilitychange/beforeunload handlers
+    // keepalive: true only inside visibilitychange/beforeunload (and capped under 64 KB inside syncToDisk).
+    // Electron's onBeforeQuit already waits up to 3s for app:quit-flush-ack, so plain fetch avoids the 64 KB cap.
     window.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         this.syncToDisk({ keepalive: true }).catch(() => { });
@@ -84,7 +85,7 @@ const Storage = {
       window.electronAPI.onBeforeQuit(async () => {
         console.log('[Storage] Flushing state to disk before Electron quit...');
         try {
-          await this.syncToDisk({ keepalive: true });
+          await this.syncToDisk({ keepalive: false });
         } catch (e) {
           console.warn('[Storage] Flush on quit warning:', e.message);
         }
@@ -200,8 +201,8 @@ const Storage = {
   /**
    * Writes the entire SRS database directly to userdata/srs_state.json on disk.
    * Can be awaited immediately after every practice session!
-   * - Refuses to run until _isDiskLoaded is true, unless user has no data.
-   * - keepalive: true only inside visibilitychange/beforeunload handlers. Normal syncs use plain fetch.
+   * - Always refuses to run until _isDiskLoaded is true (prevents overwriting disk state before load completes).
+   * - keepalive: true only inside visibilitychange/beforeunload handlers AND only when <= 60 KB (below Chromium's 64 KB cap).
    * - Stop swallowing sync errors: after 3 consecutive failures show a persistent warning chip.
    */
   async syncToDisk(options = false) {
@@ -210,9 +211,8 @@ const Storage = {
     const keepalive = isOpts ? Boolean(options.keepalive) : false;
     const confirmReplace = isOpts ? Boolean(options.confirmReplace) : false;
 
-    // Refuse to run until _isDiskLoaded is true, unless user has no data
-    const hasData = (this._decks && this._decks.length > 0) || (this._cards && Object.keys(this._cards).length > 0);
-    if (!this._isDiskLoaded && hasData) {
+    // Refuse to write until disk state has finished loading (even if in-memory state is empty or history-only)
+    if (!this._isDiskLoaded) {
       console.warn('[Storage] Refusing syncToDisk: disk state has not finished loading yet.');
       return;
     }
@@ -233,12 +233,17 @@ const Storage = {
 
     try {
       this._isSyncing = true;
+      const bodyStr = JSON.stringify(payload);
+      const KEEPALIVE_MAX_BYTES = 60 * 1024;
+      const bodyBytes = (typeof TextEncoder !== 'undefined')
+        ? new TextEncoder().encode(bodyStr).length
+        : ((typeof Blob !== 'undefined') ? new Blob([bodyStr]).size : bodyStr.length);
       const fetchOpts = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: bodyStr
       };
-      if (keepalive) {
+      if (keepalive && bodyBytes <= KEEPALIVE_MAX_BYTES) {
         fetchOpts.keepalive = true;
       }
 

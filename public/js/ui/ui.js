@@ -1278,14 +1278,30 @@ const UI = {
     document.getElementById('btn-close-backup').addEventListener('click', () => modal.classList.add('hidden'));
     document.getElementById('btn-close-backup-x').addEventListener('click', () => modal.classList.add('hidden'));
 
-    exportBtn.addEventListener('click', () => {
+    exportBtn.addEventListener('click', async () => {
+      statusEl.textContent = 'Preparing backup...';
+      let sketches = {};
+      try {
+        const skRes = await fetch('/api/sketches/export');
+        if (skRes.ok) {
+          const skJson = await skRes.json();
+          if (skJson && skJson.sketches && typeof skJson.sketches === 'object' && !Array.isArray(skJson.sketches)) {
+            sketches = skJson.sketches;
+          }
+        }
+      } catch (err) {
+        console.warn('[Backup] Could not bundle sketch files:', err.message);
+      }
+
+      const sketchCount = Object.keys(sketches).length;
       const backupData = {
-        version: 1,
+        version: 2,
         timestamp: new Date().toISOString(),
         decks: DeckManager.getAll(),
         cards: CardManager.cards,
         history: ReviewHistory.history,
-        wallpaperSettings: Storage.getWallpaperSettings()
+        wallpaperSettings: Storage.getWallpaperSettings(),
+        sketches
       };
 
       const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
@@ -1295,7 +1311,9 @@ const UI = {
       a.download = `miruform-backup-${localDateStr()}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      statusEl.textContent = 'Backup file downloaded successfully!';
+      statusEl.textContent = sketchCount > 0
+        ? `Backup downloaded (including ${sketchCount} sketch image${sketchCount === 1 ? '' : 's'})!`
+        : 'Backup file downloaded successfully!';
     });
 
     importBtn.addEventListener('click', () => fileInput.click());
@@ -1337,16 +1355,37 @@ const UI = {
             }
           }
 
-          // 2. Count current vs incoming decks/cards and prompt confirmation
+          // 2. Count current vs incoming decks, cards, history days, and bundled sketches, then prompt confirmation
+          const countHistoryDays = (histObj) => Object.values(histObj || {}).reduce(
+            (acc, d) => acc + (d && typeof d === 'object' ? Object.keys(d).length : 0),
+            0
+          );
+
           const currentDecks = Storage.getDecks();
           const currentCards = Storage.getCards();
+          const currentHistory = (typeof ReviewHistory !== 'undefined' && ReviewHistory.history)
+            ? ReviewHistory.history
+            : Storage.getHistory();
           const currentDeckCount = currentDecks.length;
           const currentCardCount = Object.values(currentCards).reduce((acc, d) => acc + Object.keys(d || {}).length, 0);
+          const currentHistoryDays = countHistoryDays(currentHistory);
 
+          const incomingHistory = data.history && typeof data.history === 'object' ? data.history : {};
           const incomingDeckCount = data.decks.length;
           const incomingCardCount = Object.values(data.cards).reduce((acc, d) => acc + Object.keys(d || {}).length, 0);
+          const incomingHistoryDays = countHistoryDays(incomingHistory);
+          const incomingSketches = (data.sketches && typeof data.sketches === 'object' && !Array.isArray(data.sketches))
+            ? data.sketches
+            : null;
+          const incomingSketchEntries = incomingSketches ? Object.entries(incomingSketches) : [];
+          const sketchNote = incomingSketchEntries.length > 0
+            ? ` (plus ${incomingSketchEntries.length} bundled sketch image${incomingSketchEntries.length === 1 ? '' : 's'})`
+            : '';
+          const historyWarn = (currentHistoryDays > 0 && incomingHistoryDays === 0)
+            ? '\n\nWarning: This backup has 0 study history days and will clear your current streak/history.'
+            : '';
 
-          const confirmMsg = `Restore backup?\n\nThis will replace your current ${currentDeckCount} deck(s) and ${currentCardCount} card(s) with ${incomingDeckCount} deck(s) and ${incomingCardCount} card(s).\n\nAre you sure you want to proceed?`;
+          const confirmMsg = `Restore backup?\n\nThis will replace your current ${currentDeckCount} deck(s), ${currentCardCount} card(s), and ${currentHistoryDays} history day(s) with ${incomingDeckCount} deck(s), ${incomingCardCount} card(s), and ${incomingHistoryDays} history day(s)${sketchNote}.${historyWarn}\n\nAre you sure you want to proceed?`;
           const confirmed = (typeof window.confirm === 'function') ? window.confirm(confirmMsg) : true;
           if (!confirmed) {
             statusEl.textContent = 'Import canceled.';
@@ -1357,7 +1396,7 @@ const UI = {
           const payload = {
             decks: data.decks,
             cards: data.cards,
-            history: data.history && typeof data.history === 'object' ? data.history : {},
+            history: incomingHistory,
             wallpaperSettings: data.wallpaperSettings || null,
             confirmReplace: true
           };
@@ -1373,6 +1412,26 @@ const UI = {
             throw new Error(errJson.error || `HTTP ${res.status}`);
           }
 
+          // 4. Restore bundled sketch images in batches (backward-compatible with older backups lacking sketches)
+          let restoredSketches = 0;
+          if (incomingSketchEntries.length > 0) {
+            const BATCH_SIZE = 20;
+            for (let i = 0; i < incomingSketchEntries.length; i += BATCH_SIZE) {
+              const batchObj = Object.fromEntries(incomingSketchEntries.slice(i, i + BATCH_SIZE));
+              const skRes = await fetch('/api/sketches/restore', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sketches: batchObj })
+              });
+              if (!skRes.ok) {
+                const errJson = await skRes.json().catch(() => ({}));
+                throw new Error(errJson.error || `Failed to restore sketches (HTTP ${skRes.status})`);
+              }
+              const skResult = await skRes.json().catch(() => ({}));
+              restoredSketches += Number(skResult.restored || 0);
+            }
+          }
+
           const syncResult = await res.json();
           Storage._decks = data.decks;
           Storage._cards = data.cards;
@@ -1386,7 +1445,9 @@ const UI = {
           CardManager.init();
           ReviewHistory.init();
 
-          statusEl.textContent = 'Progress restored successfully!';
+          statusEl.textContent = restoredSketches > 0
+            ? `Progress and ${restoredSketches} sketch image${restoredSketches === 1 ? '' : 's'} restored successfully!`
+            : 'Progress restored successfully!';
           this.showToast('Data restored successfully', 'save');
           setTimeout(() => {
             modal.classList.add('hidden');

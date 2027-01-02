@@ -232,6 +232,10 @@ test('POST /api/sync safety and backup rotation', async (t) => {
     const getRes = await makeSyncRequest(port, 'GET');
     assert.equal(getRes.statusCode, 200);
     assert.equal(getRes.body.data.decks[0].id, 'survivor_deck');
+
+    // 5. Confirm failed rename left NO stale .tmp file behind
+    const leftoverTmp = fs.readdirSync(USERDATA_DIR).filter(f => f.startsWith('srs_state.json.') && f.endsWith('.tmp'));
+    assert.equal(leftoverTmp.length, 0, `Expected 0 leftover .tmp files, found: ${leftoverTmp.join(', ')}`);
   });
 
   await t.test('5. 10-minute rotation throttle with mocked clock & production default check (MOCKED)', async () => {
@@ -437,5 +441,47 @@ test('POST /api/sync safety and backup rotation', async (t) => {
     const resAllCorrupt = await makeSyncRequest(port, 'GET');
     assert.equal(resAllCorrupt.statusCode, 500, 'HTTP 500 when all candidates are corrupt');
     assert.match(resAllCorrupt.body.error, /corrupted or unreadable/);
+  });
+
+  await t.test('8. Partial wipe (decks > 0 with 0 cards or 0 history) rejected with 409 unless confirmReplace:true (AUTOMATED-RAN)', async () => {
+    cleanAllStateAndBackups();
+    const seededState = {
+      version: 1,
+      lastSaved: '2026-11-23T12:00:00.000Z',
+      decks: [{ id: 'd1', name: 'Poses' }, { id: 'd2', name: 'Portraits' }],
+      cards: { d1: { c1: { id: 'c1', difficulty: 'good' } } },
+      history: { d1: { '2026-11-23': { new: 1, review: 0, total: 1 } } }
+    };
+    fs.writeFileSync(STATE_FILE, JSON.stringify(seededState, null, 2), 'utf8');
+
+    // A. Decks present, cards wiped -> 409
+    const resCardsWipe = await makeSyncRequest(port, 'POST', {
+      decks: seededState.decks,
+      cards: {},
+      history: seededState.history
+    });
+    assert.equal(resCardsWipe.statusCode, 409, 'Rejects partial wipe of cards with 409');
+
+    // B. Decks + cards present, history wiped -> 409
+    const resHistWipe = await makeSyncRequest(port, 'POST', {
+      decks: seededState.decks,
+      cards: seededState.cards,
+      history: {}
+    });
+    assert.equal(resHistWipe.statusCode, 409, 'Rejects partial wipe of study history with 409');
+
+    // Existing file remains untouched
+    const stillOnDisk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    assert.equal(Object.keys(stillOnDisk.cards.d1).length, 1);
+    assert.equal(Object.keys(stillOnDisk.history.d1).length, 1);
+
+    // C. Explicit confirmReplace: true succeeds
+    const resConfirm = await makeSyncRequest(port, 'POST', {
+      decks: seededState.decks,
+      cards: {},
+      history: {},
+      confirmReplace: true
+    });
+    assert.equal(resConfirm.statusCode, 200);
   });
 });

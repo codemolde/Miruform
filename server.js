@@ -1614,18 +1614,27 @@ async function writeStateFile(state, options = {}) {
     }
     const jsonStr = JSON.stringify(state, null, 2);
 
-    const fileHandle = await fs.promises.open(tempFile, 'w');
     try {
-      await fileHandle.writeFile(jsonStr, 'utf8');
-      await fileHandle.sync();
-    } finally {
-      await fileHandle.close();
+      const fileHandle = await fs.promises.open(tempFile, 'w');
+      try {
+        await fileHandle.writeFile(jsonStr, 'utf8');
+        await fileHandle.sync();
+      } finally {
+        await fileHandle.close();
+      }
+
+      // Rotate backups before atomically replacing the primary state file
+      rotateBackups(options);
+
+      await fs.promises.rename(tempFile, STATE_FILE);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tempFile)) {
+          await fs.promises.unlink(tempFile);
+        }
+      } catch (cleanupErr) { }
+      throw err;
     }
-
-    // Rotate backups before atomically replacing the primary state file
-    rotateBackups(options);
-
-    await fs.promises.rename(tempFile, STATE_FILE);
 
     // Create daily snapshot from the new state using LOCAL date
     createDailySnapshot(options);
@@ -1686,30 +1695,50 @@ app.post('/api/sync', async (req, res) => {
       }
     }
 
-    const incomingDeckCount = incomingDecks.length;
-    const incomingCardCount = Object.values(incomingCards).reduce((acc, d) => acc + Object.keys(d || {}).length, 0);
+    const incomingHistory = payload.history && typeof payload.history === 'object' ? payload.history : {};
+    const countCards = (cardsObj) => Object.values(cardsObj || {}).reduce((acc, d) => acc + (d && typeof d === 'object' ? Object.keys(d).length : 0), 0);
+    const countHistoryDays = (histObj) => Object.values(histObj || {}).reduce((acc, d) => acc + (d && typeof d === 'object' ? Object.keys(d).length : 0), 0);
 
-    // Guard against accidental database wipe: 0 decks AND 0 cards while existing file has >0 of either
-    if (incomingDeckCount === 0 && incomingCardCount === 0 && !payload.confirmReplace) {
+    const incomingDeckCount = incomingDecks.length;
+    const incomingCardCount = countCards(incomingCards);
+    const incomingHistoryCount = countHistoryDays(incomingHistory);
+
+    // Guard against accidental full OR partial database wipe when existing state contains decks, cards, or study history
+    if (!payload.confirmReplace && fs.existsSync(STATE_FILE)) {
       let existingDeckCount = 0;
       let existingCardCount = 0;
+      let existingHistoryCount = 0;
 
-      if (fs.existsSync(STATE_FILE)) {
-        try {
-          const raw = fs.readFileSync(STATE_FILE, 'utf8');
-          const existing = JSON.parse(raw);
-          const eDecks = Array.isArray(existing.decks) ? existing.decks : [];
-          const eCards = existing.cards && typeof existing.cards === 'object'
-            ? existing.cards
-            : (existing.data && existing.data.cards ? existing.data.cards : {});
-          existingDeckCount = eDecks.length;
-          existingCardCount = Object.values(eCards).reduce((acc, d) => acc + Object.keys(d || {}).length, 0);
-        } catch (e) {}
-      }
+      try {
+        const raw = fs.readFileSync(STATE_FILE, 'utf8');
+        const existing = JSON.parse(raw);
+        const eDecks = Array.isArray(existing.decks)
+          ? existing.decks
+          : (existing.data && Array.isArray(existing.data.decks) ? existing.data.decks : []);
+        const eCards = existing.cards && typeof existing.cards === 'object'
+          ? existing.cards
+          : (existing.data && existing.data.cards && typeof existing.data.cards === 'object' ? existing.data.cards : {});
+        const eHistory = existing.history && typeof existing.history === 'object'
+          ? existing.history
+          : (existing.data && existing.data.history && typeof existing.data.history === 'object' ? existing.data.history : {});
+        existingDeckCount = eDecks.length;
+        existingCardCount = countCards(eCards);
+        existingHistoryCount = countHistoryDays(eHistory);
+      } catch (e) {}
 
-      if (existingDeckCount > 0 || existingCardCount > 0) {
+      const isTotalWipe = incomingDeckCount === 0 && incomingCardCount === 0 &&
+        (existingDeckCount > 0 || existingCardCount > 0 || existingHistoryCount > 0);
+      const isCardsWipe = incomingCardCount === 0 && existingCardCount > 0;
+      const isHistoryWipe = incomingHistoryCount === 0 && existingHistoryCount > 0;
+
+      if (isTotalWipe) {
         return res.status(409).json({
           error: 'Conflict: Incoming state has 0 decks and 0 cards while existing state contains data. Use confirmReplace: true to overwrite.'
+        });
+      }
+      if (isCardsWipe || isHistoryWipe) {
+        return res.status(409).json({
+          error: `Conflict: Incoming state wipes existing ${isCardsWipe ? 'cards' : 'study history'} (${incomingCardCount} cards / ${incomingHistoryCount} history days vs ${existingCardCount} cards / ${existingHistoryCount} history days on disk). Use confirmReplace: true to overwrite.`
         });
       }
     }
@@ -1719,7 +1748,7 @@ app.post('/api/sync', async (req, res) => {
       lastSaved: new Date().toISOString(),
       decks: incomingDecks,
       cards: incomingCards,
-      history: payload.history && typeof payload.history === 'object' ? payload.history : {},
+      history: incomingHistory,
       wallpaperSettings: payload.wallpaperSettings || null
     };
 
@@ -1888,6 +1917,117 @@ app.get('/api/sketch/:filename', (req, res) => {
   } catch (err) {
     console.error('[API /api/sketch/:filename] Error serving sketch:', err);
     res.status(500).json({ error: `Failed to serve sketch: ${err.message}` });
+  }
+});
+
+/**
+ * GET /api/sketches/export
+ * Returns all valid sketch images in userdata/sketches/ as a { filename: dataUrl } map
+ * so JSON backups can bundle sketch overlays alongside srs_state data.
+ */
+app.get('/api/sketches/export', (req, res) => {
+  try {
+    const sketches = {};
+    if (fs.existsSync(SKETCHES_DIR)) {
+      const mimeTypes = {
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.webp': 'image/webp'
+      };
+      const entries = fs.readdirSync(SKETCHES_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || entry.name.startsWith('.') || entry.name.endsWith('.tmp')) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        const mime = mimeTypes[ext];
+        if (!mime) continue;
+        const filePath = path.join(SKETCHES_DIR, entry.name);
+        try {
+          const buf = fs.readFileSync(filePath);
+          sketches[entry.name] = `data:${mime};base64,${buf.toString('base64')}`;
+        } catch (readErr) {
+          console.warn(`[API /api/sketches/export] Skipping unreadable sketch ${entry.name}:`, readErr.message);
+        }
+      }
+    }
+    res.json({ sketches, count: Object.keys(sketches).length });
+  } catch (err) {
+    console.error('[API /api/sketches/export] Error exporting sketches:', err);
+    res.status(500).json({ error: `Failed to export sketches: ${err.message}` });
+  }
+});
+
+/**
+ * POST /api/sketches/restore
+ * Restores bundled sketch images ({ sketches: { filename: dataUrl } }) into userdata/sketches/
+ * with strict filename sanitization, magic-byte validation, and 15 MB per-file cap.
+ */
+app.post('/api/sketches/restore', (req, res) => {
+  try {
+    const { sketches } = req.body || {};
+    if (!sketches || typeof sketches !== 'object' || Array.isArray(sketches)) {
+      return res.status(400).json({ error: 'Invalid sketches payload: expected an object map' });
+    }
+
+    fs.mkdirSync(SKETCHES_DIR, { recursive: true });
+    const realSketchesDir = fs.realpathSync(SKETCHES_DIR);
+    const MAX_SKETCH_BYTES = 15 * 1024 * 1024;
+    const SAFE_SKETCH_FILENAME = /^[a-zA-Z0-9._-]+\.(png|jpe?g|webp)$/i;
+
+    let restored = 0;
+    let skipped = 0;
+
+    for (const [rawName, dataUrl] of Object.entries(sketches)) {
+      if (
+        typeof rawName !== 'string' ||
+        rawName.includes('\0') ||
+        rawName.includes('..') ||
+        path.basename(rawName) !== rawName ||
+        !SAFE_SKETCH_FILENAME.test(rawName) ||
+        typeof dataUrl !== 'string'
+      ) {
+        skipped++;
+        continue;
+      }
+
+      const trimmedUrl = dataUrl.trim();
+      const base64Data = trimmedUrl.replace(/^data:image\/[a-zA-Z0-9+]+;base64,/, '');
+      const buffer = Buffer.from(base64Data, 'base64');
+
+      if (buffer.length === 0 || buffer.length > MAX_SKETCH_BYTES) {
+        skipped++;
+        continue;
+      }
+
+      // Magic bytes verification for PNG / JPEG / WebP
+      const isPng = buffer.length >= 8 &&
+        buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+        buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
+      const isJpg = buffer.length >= 3 &&
+        buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+      const isWebp = buffer.length >= 12 &&
+        buffer.toString('ascii', 0, 4) === 'RIFF' &&
+        buffer.toString('ascii', 8, 12) === 'WEBP';
+
+      if (!isPng && !isJpg && !isWebp) {
+        skipped++;
+        continue;
+      }
+
+      const destPath = path.resolve(realSketchesDir, rawName);
+      if (!isPathInside(destPath, realSketchesDir) || destPath === realSketchesDir) {
+        skipped++;
+        continue;
+      }
+
+      fs.writeFileSync(destPath, buffer);
+      restored++;
+    }
+
+    res.json({ success: true, restored, skipped });
+  } catch (err) {
+    console.error('[API /api/sketches/restore] Error restoring sketches:', err);
+    res.status(500).json({ error: `Failed to restore sketches: ${err.message}` });
   }
 });
 

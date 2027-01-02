@@ -122,24 +122,50 @@ const DeckManager = {
     return deck;
   },
 
-  delete(id) {
+  delete(id, options = {}) {
+    const deckToDelete = this.getById(id);
     const remainingDecks = this.decks.filter(d => d.id !== id);
-    let remainingCards = 0;
     const cards = (typeof CardManager !== 'undefined' && CardManager.cards) ? CardManager.cards : (Storage.getCards() || {});
+    const history = (typeof ReviewHistory !== 'undefined' && ReviewHistory.history) ? ReviewHistory.history : (Storage.getHistory() || {});
+
+    const deckCardsObj = cards[id] && typeof cards[id] === 'object' ? cards[id] : {};
+    const deckCardCount = Object.keys(deckCardsObj).length;
+    const deckHistoryObj = history[id] && typeof history[id] === 'object' ? history[id] : {};
+    const deckHistoryCount = Object.keys(deckHistoryObj).length;
+
+    let remainingCards = 0;
     for (const [dId, dCards] of Object.entries(cards)) {
       if (dId !== id && dCards && typeof dCards === 'object') {
         remainingCards += Object.keys(dCards).length;
       }
     }
+    let remainingHistory = 0;
+    for (const [dId, dHist] of Object.entries(history)) {
+      if (dId !== id && dHist && typeof dHist === 'object') {
+        remainingHistory += Object.keys(dHist).length;
+      }
+    }
 
     const willBeEmpty = remainingDecks.length === 0 && remainingCards === 0;
+    const clearsCardsOrHistory = (deckCardCount > 0 && remainingCards === 0) ||
+      (deckHistoryCount > 0 && remainingHistory === 0);
 
-    if (willBeEmpty) {
-      const confirmed = (typeof window !== 'undefined' && typeof window.confirm === 'function')
-        ? window.confirm("This will remove all decks/cards")
-        : true;
-      if (!confirmed) {
-        return false;
+    if (!options.skipConfirm) {
+      if (willBeEmpty) {
+        const confirmed = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+          ? window.confirm("This will remove all decks/cards")
+          : true;
+        if (!confirmed) {
+          return false;
+        }
+      } else if (deckCardCount > 0 || deckHistoryCount > 0) {
+        const deckName = (deckToDelete && deckToDelete.name) || id;
+        const confirmed = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+          ? window.confirm(`Delete deck "${deckName}" and permanently remove its ${deckCardCount} card(s) and ${deckHistoryCount} history day(s)?`)
+          : true;
+        if (!confirmed) {
+          return false;
+        }
       }
     }
 
@@ -148,7 +174,7 @@ const DeckManager = {
     CardManager.deleteForDeck(id, { skipConfirm: true });
     ReviewHistory.deleteForDeck(id);
 
-    if (willBeEmpty && typeof Storage !== 'undefined' && typeof Storage.syncToDisk === 'function') {
+    if ((willBeEmpty || clearsCardsOrHistory) && typeof Storage !== 'undefined' && typeof Storage.syncToDisk === 'function') {
       Storage.syncToDisk({ confirmReplace: true }).catch(err => {
         console.error('[DeckManager] Error syncing deletion to disk:', err);
       });
@@ -452,9 +478,6 @@ const CardManager = {
     if (attempt.timestamp) attemptObj.timestamp = attempt.timestamp;
 
     card.attempts.push(attemptObj);
-    if (card.attempts.length > 15) {
-      card.attempts.shift();
-    }
     this.save();
 
     if (typeof Storage !== 'undefined') {
@@ -635,9 +658,11 @@ const CardManager = {
       }
     }
 
+    const hadCard = Boolean(this.cards[deckId] && this.cards[deckId][cardId]);
     const willBeEmpty = decks.length === 0 && remainingCards === 0;
+    const clearsAllCards = hadCard && remainingCards === 0;
 
-    if (willBeEmpty) {
+    if (willBeEmpty || clearsAllCards) {
       const confirmed = (typeof window !== 'undefined' && typeof window.confirm === 'function')
         ? window.confirm("This will remove all decks/cards")
         : true;
@@ -650,7 +675,7 @@ const CardManager = {
     }
     this.save();
 
-    if (willBeEmpty && typeof Storage !== 'undefined' && typeof Storage.syncToDisk === 'function') {
+    if ((willBeEmpty || clearsAllCards) && typeof Storage !== 'undefined' && typeof Storage.syncToDisk === 'function') {
       Storage.syncToDisk({ confirmReplace: true }).catch(err => {
         console.error('[CardManager] Error syncing deletion to disk:', err);
       });
@@ -813,6 +838,7 @@ const CardManager = {
   },
 
   deleteForDeck(deckId, options = {}) {
+    const hadDeckCards = Boolean(this.cards && this.cards[deckId] && Object.keys(this.cards[deckId]).length > 0);
     if (!options.skipConfirm) {
       const decks = (typeof DeckManager !== 'undefined' && DeckManager.decks) ? DeckManager.decks : (Storage.getDecks() || []);
       const remainingDecks = decks.filter(d => d.id !== deckId);
@@ -823,7 +849,8 @@ const CardManager = {
         }
       }
       const willBeEmpty = remainingDecks.length === 0 && remainingCards === 0;
-      if (willBeEmpty) {
+      const clearsAllCards = hadDeckCards && remainingCards === 0;
+      if (willBeEmpty || clearsAllCards) {
         const confirmed = (typeof window !== 'undefined' && typeof window.confirm === 'function')
           ? window.confirm("This will remove all decks/cards")
           : true;
@@ -891,7 +918,22 @@ const CardManager = {
             target.tags = Array.from(new Set([...oldTags, ...newTags]));
             const oldAttempts = Array.isArray(oldCard.attempts) ? oldCard.attempts : [];
             const newAttempts = Array.isArray(target.attempts) ? target.attempts : [];
-            target.attempts = [...oldAttempts, ...newAttempts].slice(-15);
+            const seenAttempts = new Set();
+            const mergedAttempts = [];
+            for (const att of [...oldAttempts, ...newAttempts]) {
+              if (!att || typeof att !== 'object') continue;
+              const dedupeKey = att.id
+                ? `id:${att.id}`
+                : `${att.date || ''}|${att.rating || ''}|${att.sketchUrl || ''}`;
+              if (seenAttempts.has(dedupeKey)) continue;
+              seenAttempts.add(dedupeKey);
+              mergedAttempts.push(att);
+            }
+            target.attempts = mergedAttempts;
+            if (oldCard.firstReviewDate && (!target.firstReviewDate || oldCard.firstReviewDate < target.firstReviewDate)) {
+              target.firstReviewDate = oldCard.firstReviewDate;
+            }
+            target.lapses = Math.max(oldCard.lapses || 0, target.lapses || 0);
             if ((oldCard.reviewCount || 0) > (target.reviewCount || 0)) {
               target.difficulty = oldCard.difficulty || target.difficulty;
               target.interval = oldCard.interval || target.interval;
