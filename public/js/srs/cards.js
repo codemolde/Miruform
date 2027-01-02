@@ -21,8 +21,8 @@ const ReviewHistory = {
     Storage.saveHistory(this.history);
   },
 
-  /** Record one review for a deck on today's date */
-  record(deckId, isNewCard, now = new Date()) {
+  /** Record one review for a deck on today's date (optionally accumulating studySeconds) */
+  record(deckId, isNewCard, now = new Date(), studySeconds = 0) {
     if (!this.history[deckId]) {
       this.history[deckId] = {};
     }
@@ -31,19 +31,28 @@ const ReviewHistory = {
     // Migrate old flat number format to object if necessary
     if (typeof this.history[deckId][todayStr] === 'number') {
       const val = this.history[deckId][todayStr];
-      this.history[deckId][todayStr] = { new: 0, review: val, total: val };
+      this.history[deckId][todayStr] = { new: 0, review: val, total: val, studySeconds: 0 };
     }
 
     if (!this.history[deckId][todayStr]) {
-      this.history[deckId][todayStr] = { new: 0, review: 0, total: 0 };
+      this.history[deckId][todayStr] = { new: 0, review: 0, total: 0, studySeconds: 0 };
     }
 
     const entry = this.history[deckId][todayStr];
     if (isNewCard) entry.new++;
     else entry.review++;
     entry.total++;
+    entry.studySeconds = (entry.studySeconds || 0) + Math.max(0, Math.round(studySeconds || 0));
 
     this.save();
+  },
+
+  /** Get accumulated study time (seconds) for a deck on today's date */
+  getTodayStudySeconds(deckId, now = new Date()) {
+    if (!this.history[deckId]) return 0;
+    const entry = this.history[deckId][localDateStr(now)];
+    if (!entry || typeof entry === 'number') return 0;
+    return entry.studySeconds || 0;
   },
 
   /** Get review counts for a specific deck on a specific date */
@@ -96,13 +105,14 @@ const DeckManager = {
     Storage.saveDecks(this.decks);
   },
 
-  create(name, folderPath, newLimit, reviewLimit) {
+  create(name, folderPath, newLimit, reviewLimit, dailyTimeBudgetMin = 0) {
     const deck = {
       id: 'deck_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6),
       name: name.trim(),
       folderPath: folderPath.trim(),
       newLimit: parseInt(newLimit, 10) || 20,
       reviewLimit: parseInt(reviewLimit, 10) || 200,
+      dailyTimeBudgetMin: Math.max(0, parseInt(dailyTimeBudgetMin, 10) || 0),
       createdAt: new Date().toISOString()
     };
     this.decks.push(deck);
@@ -110,13 +120,14 @@ const DeckManager = {
     return deck;
   },
 
-  update(id, name, folderPath, newLimit, reviewLimit) {
+  update(id, name, folderPath, newLimit, reviewLimit, dailyTimeBudgetMin = 0) {
     const deck = this.getById(id);
     if (deck) {
       deck.name = name.trim();
       deck.folderPath = folderPath.trim();
       deck.newLimit = parseInt(newLimit, 10) || 20;
       deck.reviewLimit = parseInt(reviewLimit, 10) || 200;
+      deck.dailyTimeBudgetMin = Math.max(0, parseInt(dailyTimeBudgetMin, 10) || 0);
       this.save();
     }
     return deck;
@@ -242,75 +253,105 @@ const CardManager = {
     return this.cards[deckId] || {};
   },
 
-  /** Rate an image card (SM-2 variant with Mean Reversion & Timer-Weighted scaling) */
-  rateCard(deckId, imageId, imageName, difficulty, studyDuration = null) {
-    if (!this.cards[deckId]) {
-      this.cards[deckId] = {};
-    }
+  /**
+   * Self-calibrating median study duration (seconds) for cards sharing a non-'leech' tag.
+   * Falls back to all cards in the deck if fewer than 5 tagged samples exist; returns null if still < 5.
+   */
+  getCategoryMedianDuration(deckId, tags = []) {
+    const deckCards = this.cards[deckId];
+    if (!deckCards || typeof deckCards !== 'object') return null;
 
-    if (studyDuration === null) {
-      studyDuration = (typeof UI !== 'undefined' && UI.getTimerDuration)
-        ? UI.getTimerDuration()
-        : (typeof TimerManager !== 'undefined' ? TimerManager.duration : 0);
-    }
+    const allCards = Object.values(deckCards).filter(c => c && typeof c.lastStudyDuration === 'number' && c.lastStudyDuration > 0);
+    const targetTags = new Set((Array.isArray(tags) ? tags : []).filter(t => typeof t === 'string' && t && t !== 'leech'));
 
-    const existing = this.cards[deckId][imageId];
-    const now = new Date();
-    const todayStr = localDateStr(now);
+    let samples = [];
+    if (targetTags.size > 0) {
+      samples = allCards
+        .filter(c => Array.isArray(c.tags) && c.tags.some(t => targetTags.has(t)))
+        .map(c => c.lastStudyDuration);
+    }
+    if (samples.length < 5) {
+      samples = allCards.map(c => c.lastStudyDuration);
+    }
+    if (samples.length < 5) return null;
+
+    samples.sort((a, b) => a - b);
+    const mid = Math.floor(samples.length / 2);
+    return (samples.length % 2 === 1) ? samples[mid] : (samples[mid - 1] + samples[mid]) / 2;
+  },
+
+  /**
+   * Shared V4 schedule calculator used by both rateCard() and getProjectedInterval()
+   * so rating button previews never drift from actual scheduling.
+   */
+  _computeNextSchedule(deckId, existing, difficulty, studyDuration = 0, now = new Date(), options = {}) {
+    const minEase = 1.4;
+    const maxEase = 2.8;
+    const targetEase = 2.3;
+    const maxInterval = 180;
+
     const isNewCard = !existing || !existing.difficulty;
     const prevReviews = existing ? (existing.reviewCount || 0) : 0;
-    const prevEase = Math.max(1.5, Math.min(3.0, existing ? (existing.easeFactor || 1.5) : 1.5));
+    const rawPrevEase = (existing && typeof existing.easeFactor === 'number' && existing.easeFactor > 0)
+      ? existing.easeFactor
+      : 2.0;
+    const prevEase = Math.max(minEase, Math.min(maxEase, rawPrevEase));
     const prevConsecutive = existing
-      ? (existing.consecutiveSuccesses || (existing.difficulty === 'medium' || existing.difficulty === 'easy' ? 1 : 0))
+      ? (typeof existing.consecutiveSuccesses === 'number'
+        ? existing.consecutiveSuccesses
+        : (existing.difficulty === 'medium' || existing.difficulty === 'easy' ? 1 : 0))
       : 0;
+    const prevInterval = existing ? (existing.interval || 0) : 0;
+    const existingPreLapse = existing ? (existing.preLapseInterval || 0) : 0;
 
-    const targetEase = 2.3;
-    const minEase = 1.5;
-    const maxEase = 3.0;
+    const cardTags = existing && Array.isArray(existing.tags) ? existing.tags : [];
+    const categoryMedian = this.getCategoryMedianDuration(deckId, cardTags);
+    const timeRatio = (studyDuration > 0 && categoryMedian > 0) ? (studyDuration / categoryMedian) : null;
+    const isFastPass = difficulty === 'easy' && timeRatio !== null && timeRatio < 0.5 && prevReviews < 2;
 
-    let interval, easeFactor, consecutiveSuccesses = 0;
+    let interval = 0;
+    let easeFactor = prevEase;
+    let consecutiveSuccesses = 0;
+    let preLapseInterval = 0;
 
     if (difficulty === 'again') {
-      // Again (<10m reset button): resets interval, increases lapses, remains due today for immediate recall
       interval = 0;
-      // Capped at minimum 1.5 ease (prevents Ease Hell)
-      easeFactor = Math.max(minEase, Math.min(maxEase, Math.round((prevEase - 0.2) * 100) / 100));
+      easeFactor = Math.max(minEase, Math.min(maxEase, Math.round((prevEase - 0.20) * 100) / 100));
       consecutiveSuccesses = 0;
+      preLapseInterval = Math.max(existingPreLapse, prevInterval);
     } else if (isNewCard) {
       switch (difficulty) {
         case 'hard':
           interval = 1;
-          easeFactor = 1.5; // Capped at min 1.5
+          easeFactor = 1.5;
           consecutiveSuccesses = 0;
           break;
         case 'medium':
           interval = 3;
-          easeFactor = 1.8;
+          easeFactor = 2.0;
           consecutiveSuccesses = 1;
           break;
         case 'easy':
           interval = 7;
-          // Timer-weighted scaling: short gesture drill (<= 45s) caps Easy jump to max 4 days
-          if (studyDuration > 0 && studyDuration <= 45) {
-            interval = Math.min(interval, 4);
+          if (isFastPass) {
+            interval = Math.min(interval, 5);
           }
-          easeFactor = 2.0;
+          easeFactor = 2.3;
           consecutiveSuccesses = 1;
           break;
       }
-    } else {
-      const prevInterval = existing.interval || 1;
-
+      preLapseInterval = 0;
+    } else if (prevInterval === 0 && existingPreLapse >= 4) {
+      // Ebbinghaus relearning savings when graduating back from a lapse
+      const savingsBase = Math.max(2, Math.min(10, Math.round(existingPreLapse * 0.25)));
       switch (difficulty) {
         case 'hard':
-          interval = Math.max(1, Math.round(prevInterval * 0.5));
-          // Minimum ease capped at 1.5 (prevents permanent SM-2 Ease Hell)
+          interval = 1;
           easeFactor = Math.max(minEase, Math.min(maxEase, Math.round((prevEase - 0.15) * 100) / 100));
           consecutiveSuccesses = 0;
           break;
         case 'medium':
-          interval = Math.max(prevInterval + 1, Math.round(prevInterval * prevEase));
-          // Soft mean-reversion toward 2.3 on consecutive successes with NO constant offset shift
+          interval = savingsBase;
           if (prevConsecutive >= 1) {
             const diff = targetEase - prevEase;
             if (Math.abs(diff) < 0.005) {
@@ -331,25 +372,193 @@ const CardManager = {
           easeFactor = Math.max(minEase, Math.min(maxEase, Math.round(easeFactor * 100) / 100));
           break;
         case 'easy':
-          interval = Math.max(prevInterval + 2, Math.round(prevInterval * prevEase * 1.3));
-          // Timer-weighted scaling: if studied with very short timer (<= 45s) on first 2 reviews, cap to max 4 days
-          if (prevReviews < 2 && studyDuration > 0 && studyDuration <= 45) {
-            interval = Math.min(interval, 4);
-          }
-          // Easy awards an explicit ease reward (+0.10), capped at maxEase 3.0
-          easeFactor = prevEase + 0.10;
+          interval = Math.min(14, Math.max(savingsBase + 1, Math.round(savingsBase * (isFastPass ? 1.15 : 1.3))));
+          easeFactor = Math.max(minEase, Math.min(maxEase, Math.round((prevEase + 0.10) * 100) / 100));
           consecutiveSuccesses = prevConsecutive + 1;
-          easeFactor = Math.max(minEase, Math.min(maxEase, Math.round(easeFactor * 100) / 100));
           break;
       }
+      preLapseInterval = 0;
+    } else {
+      const basePrevInterval = prevInterval > 0 ? prevInterval : 1;
+      let overdueDays = 0;
+      if (prevInterval > 0 && existing && existing.dueDate) {
+        const todayStr = localDateStr(now);
+        const dueStr = localDateStr(existing.dueDate);
+        const [ty, tm, td] = todayStr.split('-').map(Number);
+        const [dy, dm, dd] = dueStr.split('-').map(Number);
+        if (!Number.isNaN(ty) && !Number.isNaN(dy)) {
+          overdueDays = Math.max(0, Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(dy, dm - 1, dd)) / 86400000));
+        }
+      }
+
+      switch (difficulty) {
+        case 'hard': {
+          const effectiveInterval = prevInterval > 0
+            ? Math.min(prevInterval * 2.5, prevInterval + Math.round(overdueDays * 0.25))
+            : 1;
+          interval = prevInterval > 0
+            ? Math.max(prevInterval, Math.round(effectiveInterval * 1.15))
+            : 1;
+          easeFactor = Math.max(minEase, Math.min(maxEase, Math.round((prevEase - 0.15) * 100) / 100));
+          consecutiveSuccesses = 0;
+          break;
+        }
+        case 'medium': {
+          const effectiveInterval = prevInterval > 0
+            ? Math.min(prevInterval * 2.5, prevInterval + Math.round(overdueDays * 0.5))
+            : basePrevInterval;
+          interval = Math.max(basePrevInterval + 1, Math.round(effectiveInterval * prevEase));
+          if (timeRatio !== null && timeRatio > 1.75) {
+            interval = Math.max(basePrevInterval + 1, Math.round(interval * 0.90));
+          }
+          if (prevConsecutive >= 1) {
+            const diff = targetEase - prevEase;
+            if (Math.abs(diff) < 0.005) {
+              easeFactor = targetEase;
+            } else {
+              const step = Math.round(0.10 * diff * 100) / 100;
+              if (step === 0) {
+                easeFactor = diff > 0 ? Math.min(targetEase, prevEase + 0.01) : Math.max(targetEase, prevEase - 0.01);
+              } else {
+                easeFactor = prevEase + step;
+              }
+            }
+            consecutiveSuccesses = prevConsecutive + 1;
+          } else {
+            easeFactor = prevEase;
+            consecutiveSuccesses = 1;
+          }
+          easeFactor = Math.max(minEase, Math.min(maxEase, Math.round(easeFactor * 100) / 100));
+          break;
+        }
+        case 'easy': {
+          const effectiveInterval = prevInterval > 0
+            ? Math.min(prevInterval * 2.5, prevInterval + overdueDays)
+            : basePrevInterval;
+          const easyMultiplier = isFastPass ? 1.15 : 1.3;
+          interval = Math.max(basePrevInterval + 2, Math.round(effectiveInterval * prevEase * easyMultiplier));
+          easeFactor = Math.max(minEase, Math.min(maxEase, Math.round((prevEase + 0.10) * 100) / 100));
+          consecutiveSuccesses = prevConsecutive + 1;
+          break;
+        }
+      }
+      preLapseInterval = 0;
     }
+
+    if (options && options.isRecallMode === true && (difficulty === 'medium' || difficulty === 'easy')) {
+      const minBound = (!isNewCard && prevInterval > 0) ? prevInterval + 1 : 1;
+      interval = Math.max(minBound, Math.round(interval * 1.15));
+    }
+
+    if (difficulty !== 'again') {
+      interval = Math.min(maxInterval, Math.max(1, interval));
+    }
+
+    return {
+      isNewCard,
+      prevReviews,
+      interval,
+      easeFactor,
+      consecutiveSuccesses,
+      preLapseInterval
+    };
+  },
+
+  /**
+   * Time-weighted, tag-load-balanced fuzzing to smooth daily review workload
+   * and interleave cards sharing the same art category tag.
+   */
+  _applyLoadBalancedFuzz(deckId, imageId, baseInterval, cardTags = [], cardEstSec = 180, now = new Date()) {
+    if (baseInterval < 4) return baseInterval;
+
+    let delta = 1;
+    if (baseInterval <= 6) {
+      delta = 1;
+    } else if (baseInterval <= 20) {
+      delta = Math.min(3, Math.max(1, Math.round(baseInterval * 0.12)));
+    } else {
+      delta = Math.min(7, Math.max(2, Math.round(baseInterval * 0.10)));
+    }
+
+    const minDay = Math.max(2, baseInterval - delta);
+    const maxDay = Math.min(180, baseInterval + delta);
+    const deckCards = (this.cards[deckId] && typeof this.cards[deckId] === 'object') ? this.cards[deckId] : {};
+    const deckMedian = this.getCategoryMedianDuration(deckId, []) || 180;
+    const ownTags = new Set((Array.isArray(cardTags) ? cardTags : []).filter(t => typeof t === 'string' && t && t !== 'leech'));
+
+    let bestDay = baseInterval;
+    let bestScore = Infinity;
+
+    for (let d = minDay; d <= maxDay; d++) {
+      const targetDate = new Date(now);
+      targetDate.setDate(targetDate.getDate() + d);
+      const dateStr = localDateStr(targetDate);
+
+      let timeLoadSec = 0;
+      let sameTagCount = 0;
+
+      for (const [cid, c] of Object.entries(deckCards)) {
+        if (cid === imageId || !c || !c.difficulty || c.dueDate !== dateStr) continue;
+        timeLoadSec += (c.lastStudyDuration > 0 ? c.lastStudyDuration : deckMedian);
+        if (ownTags.size > 0 && Array.isArray(c.tags) && c.tags.some(t => ownTags.has(t))) {
+          sameTagCount++;
+        }
+      }
+
+      const score = (timeLoadSec / 60) + (sameTagCount * 3.5) + (Math.abs(d - baseInterval) * 0.15);
+      if (score < bestScore) {
+        bestScore = score;
+        bestDay = d;
+      }
+    }
+
+    return bestDay;
+  },
+
+  /** Rate an image card (V4 SM-2 variant with savings, overdue bonus, leech soft-landing & category-relative time scaling) */
+  rateCard(deckId, imageId, imageName, difficulty, studyDuration = null, options = {}) {
+    if (!this.cards[deckId]) {
+      this.cards[deckId] = {};
+    }
+
+    if (studyDuration === null) {
+      studyDuration = (typeof UI !== 'undefined' && UI.getTimerDuration)
+        ? UI.getTimerDuration()
+        : (typeof TimerManager !== 'undefined' ? TimerManager.duration : 0);
+    }
+
+    const opts = (options && typeof options === 'object') ? options : {};
+    const now = opts.now ? new Date(opts.now) : new Date();
+    const todayStr = localDateStr(now);
+    const existing = this.cards[deckId][imageId];
+
+    const {
+      isNewCard,
+      prevReviews,
+      interval: baseInterval,
+      easeFactor,
+      consecutiveSuccesses,
+      preLapseInterval
+    } = this._computeNextSchedule(deckId, existing, difficulty, studyDuration, now, opts);
+
+    const lapses = ((existing && existing.lapses) || 0) + (difficulty === 'again' ? 1 : 0);
+    const tags = existing && Array.isArray(existing.tags) ? [...existing.tags] : [];
+    let isLeech = Boolean(existing && existing.isLeech);
+    if (lapses >= 4) {
+      if (!tags.includes('leech')) {
+        tags.push('leech');
+      }
+      isLeech = true;
+    }
+
+    const interval = (opts.disableFuzz === true || baseInterval < 4)
+      ? baseInterval
+      : this._applyLoadBalancedFuzz(deckId, imageId, baseInterval, tags, studyDuration > 0 ? studyDuration : 180, now);
 
     const dueDate = new Date(now);
     if (interval > 0) {
       dueDate.setDate(dueDate.getDate() + interval);
     }
-
-    const lapses = ((existing && existing.lapses) || 0) + (difficulty === 'again' ? 1 : 0);
 
     this.cards[deckId][imageId] = {
       imageId,
@@ -363,23 +572,25 @@ const CardManager = {
       interval,
       easeFactor,
       consecutiveSuccesses,
+      preLapseInterval,
       lastStudyDuration: studyDuration || 0,
       dueDate: interval === 0 ? todayStr : localDateStr(dueDate),
       lapses,
+      isLeech,
       reviewCount: prevReviews + 1,
       lastReviewDate: todayStr,
       firstReviewDate: existing ? (existing.firstReviewDate || todayStr) : todayStr,
-      tags: existing && Array.isArray(existing.tags) ? existing.tags : [],
+      tags,
       attempts: existing && Array.isArray(existing.attempts) ? existing.attempts : []
     };
 
     this.save();
-    ReviewHistory.record(deckId, isNewCard);
+    ReviewHistory.record(deckId, isNewCard, now, Math.max(0, studyDuration || 0));
 
     return this.cards[deckId][imageId];
   },
 
-  getProjectedInterval(deckId, imageId, difficulty, studyDuration = null) {
+  getProjectedInterval(deckId, imageId, difficulty, studyDuration = null, options = {}) {
     if (difficulty === 'again') {
       return '<10m';
     }
@@ -390,40 +601,11 @@ const CardManager = {
         : (typeof TimerManager !== 'undefined' ? TimerManager.duration : 0);
     }
 
+    const opts = (options && typeof options === 'object') ? options : {};
+    const now = opts.now ? new Date(opts.now) : new Date();
     const existing = this.getCard(deckId, imageId);
-    const isNew = !existing || !existing.difficulty;
-    const prevReviews = existing ? (existing.reviewCount || 0) : 0;
-
-    let projected = 1;
-    if (isNew) {
-      switch (difficulty) {
-        case 'hard': projected = 1; break;
-        case 'medium': projected = 3; break;
-        case 'easy': projected = 7; break;
-      }
-    } else {
-      const prevInterval = existing.interval || 1;
-      const prevEase = Math.max(1.5, Math.min(3.0, existing.easeFactor || 1.5));
-
-      switch (difficulty) {
-        case 'hard':
-          projected = Math.max(1, Math.round(prevInterval * 0.5));
-          break;
-        case 'medium':
-          projected = Math.max(prevInterval + 1, Math.round(prevInterval * prevEase));
-          break;
-        case 'easy':
-          projected = Math.max(prevInterval + 2, Math.round(prevInterval * prevEase * 1.3));
-          break;
-      }
-    }
-
-    // Timer-weighted scaling: short gesture drill (<= 45s) on first 2 reviews caps Easy jump to max 4 days
-    if (difficulty === 'easy' && prevReviews < 2 && studyDuration > 0 && studyDuration <= 45) {
-      projected = Math.min(projected, 4);
-    }
-
-    return projected;
+    const { interval } = this._computeNextSchedule(deckId, existing, difficulty, studyDuration, now, opts);
+    return interval;
   },
 
   getAttempts(deckId, imageId) {

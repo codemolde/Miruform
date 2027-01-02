@@ -124,7 +124,7 @@ const SessionManager = {
     return this.images;
   },
 
-  startSession(deckId, mode, images, newLimit, reviewLimit, tagFilter = null) {
+  startSession(deckId, mode, images, newLimit, reviewLimit, tagFilter = null, budgetSec = 0) {
     this.deckId = deckId;
     this.mode = mode;
     this.tagFilter = tagFilter ? tagFilter.trim().toLowerCase().replace(/^#/, '') : null;
@@ -158,6 +158,11 @@ const SessionManager = {
     }
     this.images = pool;
 
+    const effectiveBudgetSec = (typeof budgetSec === 'number' && budgetSec > 0) ? budgetSec : 0;
+    const fallbackSec = (effectiveBudgetSec > 0 && typeof CardManager.getCategoryMedianDuration === 'function'
+      ? CardManager.getCategoryMedianDuration(deckId, [])
+      : null) || 180;
+
     if (mode === 'free') {
       this.queue = this._shuffle(pool.map(img => img.id));
     } else if (mode === 'new') {
@@ -168,7 +173,23 @@ const SessionManager = {
           const card = deckCards[id] || (!imgObj?.isChild && imgObj?.path && deckCards[imgObj.path]);
           return !card || !card.difficulty;
         });
-      this.queue = this._shuffle(unseenIds).slice(0, newLimit);
+      const shuffled = this._shuffle(unseenIds);
+      if (effectiveBudgetSec > 0) {
+        const selected = [];
+        let accumulatedSec = 0;
+        for (const id of shuffled) {
+          if (selected.length >= newLimit) break;
+          const imgObj = pool.find(i => i.id === id);
+          const card = deckCards[id] || (!imgObj?.isChild && imgObj?.path && deckCards[imgObj.path]);
+          const estSec = (card && card.lastStudyDuration > 0) ? card.lastStudyDuration : fallbackSec;
+          if (selected.length > 0 && accumulatedSec + estSec > effectiveBudgetSec) break;
+          selected.push(id);
+          accumulatedSec += estSec;
+        }
+        this.queue = selected;
+      } else {
+        this.queue = shuffled.slice(0, newLimit);
+      }
     } else if (mode === 'review') {
       // Automatic daily queue sorting: orders overdue cards by highest lapse/difficulty priority first
       const dueCards = CardManager.getDueCards(deckId, this.tagFilter, true);
@@ -185,7 +206,21 @@ const SessionManager = {
         return CardManager.getCardPriority(cardB) - CardManager.getCardPriority(cardA);
       });
 
-      const selected = eligiblePoolImages.slice(0, reviewLimit);
+      let selected;
+      if (effectiveBudgetSec > 0) {
+        selected = [];
+        let accumulatedSec = 0;
+        for (const img of eligiblePoolImages) {
+          if (selected.length >= reviewLimit) break;
+          const card = dueCardMap.get(img.id) || dueCardMap.get(img.path);
+          const estSec = (card && card.lastStudyDuration > 0) ? card.lastStudyDuration : fallbackSec;
+          if (selected.length > 0 && accumulatedSec + estSec > effectiveBudgetSec) break;
+          selected.push(img);
+          accumulatedSec += estSec;
+        }
+      } else {
+        selected = eligiblePoolImages.slice(0, reviewLimit);
+      }
       // SessionManager.nextImage() pops from the end of this.queue.
       // Reversing the priority-sorted array guarantees that the highest priority card is popped FIRST.
       this.queue = selected.map(img => img.id).reverse();

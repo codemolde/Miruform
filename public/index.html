@@ -616,6 +616,11 @@
             </svg></span> <span>Reflow Overdue Backlog</span> <span id="reflow-badge"
             class="reflow-badge hidden">0</span>
         </button>
+        <label class="session-option-toggle" for="chk-auto-flip-mature"
+          title="Horizontally mirrors mature references (14d+ interval) on alternating reviews to test form understanding instead of pixel memory">
+          <input type="checkbox" id="chk-auto-flip-mature">
+          <span>Auto-flip mature cards (14d+)</span>
+        </label>
       </div>
 
       <!-- Heatmap & Activity Section -->
@@ -2023,6 +2028,12 @@
               </button>
               <button type="button" id="btn-remove-crop" class="btn-danger-micro" title="Remove crop only (keep card)">Remove Crop</button>
             </div>
+            <button type="button" id="session-leech-nudge" class="session-leech-nudge hidden"
+              title="High-lapse card — click to isolate the hard area with Smart Crop [C]">
+              <span id="leech-nudge-text">Leech — Isolate trouble area</span> <kbd>C</kbd>
+            </button>
+            <span id="session-mirrored-pill" class="session-mirrored-pill hidden"
+              title="Auto-flipped for mature form check [M to toggle]">Mirrored</span>
             <div id="session-card-tags" class="session-card-tags"></div>
           </div>
         </div>
@@ -2651,6 +2662,11 @@
               <label for="input-deck-review-limit">Max Reviews/Day</label>
               <input type="number" id="input-deck-review-limit" min="0" value="200" required style="width: 100%;">
             </div>
+          </div>
+          <div class="form-group">
+            <label for="input-deck-time-budget">Daily Budget (min)</label>
+            <input type="number" id="input-deck-time-budget" min="0" max="240" value="0" style="width: 100%;">
+            <small class="form-hint">0 = Off (e.g. 35m caps daily review load)</small>
           </div>
           <div id="folder-error" class="form-error hidden"></div>
           <div class="modal-actions">

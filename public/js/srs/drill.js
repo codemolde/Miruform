@@ -60,7 +60,7 @@ const FlashRecallManager = {
   },
 
   getMasteryChallenge(card) {
-    if (!card || (card.easeFactor !== undefined && card.easeFactor <= 2.4) || (card.interval || 0) <= 7) {
+    if (!card || (card.interval || 0) < 14 || (card.lapses || 0) > 2) {
       return null;
     }
     const challenges = [

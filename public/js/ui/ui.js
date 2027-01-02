@@ -720,6 +720,33 @@ const UI = {
       });
     }
 
+    // Leech → Smart Crop nudge pill
+    const btnLeechNudge = document.getElementById('session-leech-nudge');
+    if (btnLeechNudge) {
+      btnLeechNudge.addEventListener('click', () => {
+        if (typeof SmartCropManager !== 'undefined' && typeof SmartCropManager.startCrop === 'function') {
+          SmartCropManager.startCrop();
+        }
+      });
+    }
+
+    // Optional Mature-Card Auto-Flip toggle (default Off)
+    const chkAutoFlip = document.getElementById('chk-auto-flip-mature');
+    if (chkAutoFlip) {
+      try {
+        chkAutoFlip.checked = typeof localStorage !== 'undefined' && localStorage.getItem('miruform_auto_flip_mature') === 'true';
+      } catch (e) {
+        chkAutoFlip.checked = false;
+      }
+      chkAutoFlip.addEventListener('change', () => {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('miruform_auto_flip_mature', chkAutoFlip.checked ? 'true' : 'false');
+          }
+        } catch (e) { }
+      });
+    }
+
     // Quick Tagging Dock
     const btnArtTag = document.getElementById('btn-art-tag');
     if (btnArtTag) btnArtTag.addEventListener('click', () => this.toggleTagDock());
@@ -4894,6 +4921,11 @@ const UI = {
 
     ArtistToolbox.reset();
 
+    const leechNudgeEl = document.getElementById('session-leech-nudge');
+    if (leechNudgeEl && leechNudgeEl.classList) leechNudgeEl.classList.add('hidden');
+    const mirroredPillEl = document.getElementById('session-mirrored-pill');
+    if (mirroredPillEl && mirroredPillEl.classList) mirroredPillEl.classList.add('hidden');
+
     if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
       ExtensionHost.emit('cardChange', {
         deckId: this.currentDeckId,
@@ -5226,11 +5258,24 @@ const UI = {
     }
 
     const duePill = document.getElementById('deck-detail-due-pill');
-    if (stats.due > 0) {
-      duePill.textContent = `${stats.due} Due Today${this.selectedTagFilter ? ` (#${this.selectedTagFilter})` : ''}`;
-      duePill.classList.remove('hidden');
-    } else {
-      duePill.classList.add('hidden');
+    const budgetMin = deck ? Math.max(0, parseInt(deck.dailyTimeBudgetMin, 10) || 0) : 0;
+    let budgetNote = '';
+    if (budgetMin > 0 && typeof ReviewHistory !== 'undefined' && typeof ReviewHistory.getTodayStudySeconds === 'function') {
+      const usedMin = Math.round(ReviewHistory.getTodayStudySeconds(this.currentDeckId) / 60);
+      budgetNote = usedMin >= budgetMin ? `${budgetMin}m budget reached` : `${usedMin}/${budgetMin}m today`;
+    }
+    if (duePill) {
+      if (stats.due > 0) {
+        duePill.textContent = `${stats.due} Due Today${this.selectedTagFilter ? ` (#${this.selectedTagFilter})` : ''}${budgetNote ? ` • ${budgetNote}` : ''}`;
+        duePill.classList.remove('hidden', 'budget-note-only');
+      } else if (budgetNote) {
+        duePill.textContent = budgetNote;
+        duePill.classList.remove('hidden');
+        duePill.classList.add('budget-note-only');
+      } else {
+        duePill.classList.add('hidden');
+        duePill.classList.remove('budget-note-only');
+      }
     }
 
     // Overdue Backlog Load-Balancer Button State
@@ -5626,7 +5671,15 @@ const UI = {
     const remainingNew = Math.max(0, newLimit - historyCounts.new);
     const remainingReview = Math.max(0, reviewLimit - historyCounts.review);
 
-    SessionManager.startSession(this.currentDeckId, mode, this.cachedImages, remainingNew, remainingReview, this.selectedTagFilter);
+    const deckBudgetMin = Math.max(0, parseInt(deck.dailyTimeBudgetMin, 10) || 0);
+    let budgetSec = 0;
+    if (deckBudgetMin > 0 && typeof ReviewHistory !== 'undefined' && typeof ReviewHistory.getTodayStudySeconds === 'function') {
+      const usedSec = ReviewHistory.getTodayStudySeconds(this.currentDeckId);
+      const remainingBudgetSec = Math.max(0, deckBudgetMin * 60 - usedSec);
+      budgetSec = remainingBudgetSec > 0 ? remainingBudgetSec : 1;
+    }
+
+    SessionManager.startSession(this.currentDeckId, mode, this.cachedImages, remainingNew, remainingReview, this.selectedTagFilter, budgetSec);
 
     if (SessionManager.queue.length === 0) {
       const filterMsg = this.selectedTagFilter ? `tagged with #${this.selectedTagFilter}` : 'for this study queue';
@@ -5687,6 +5740,7 @@ const UI = {
       return;
     }
 
+    this._cardStartTime = Date.now();
     this.clearBlurOverlay();
     ArtistToolbox.reset();
     if (typeof ExtensionHost !== 'undefined' && typeof ExtensionHost.emit === 'function') {
@@ -5759,6 +5813,28 @@ const UI = {
       }
     }
     if (imgEl.complete && imgEl.naturalWidth > 0) handleImageLoad();
+
+    this.renderLeechNudge(image, card);
+
+    const mirroredPillEl = document.getElementById('session-mirrored-pill');
+    if (mirroredPillEl && mirroredPillEl.classList) mirroredPillEl.classList.add('hidden');
+    let autoFlipEnabled = false;
+    try {
+      autoFlipEnabled = typeof localStorage !== 'undefined' && localStorage.getItem('miruform_auto_flip_mature') === 'true';
+    } catch (e) { }
+    if (
+      this.sessionSource === 'srs' &&
+      !this.isBoardStageOpen &&
+      autoFlipEnabled &&
+      card &&
+      (card.interval || 0) >= 14 &&
+      ((card.reviewCount || 0) % 2 === 1)
+    ) {
+      if (typeof ArtistToolbox !== 'undefined' && typeof ArtistToolbox.flipHorizontal === 'function') {
+        ArtistToolbox.flipHorizontal();
+      }
+      if (mirroredPillEl && mirroredPillEl.classList) mirroredPillEl.classList.remove('hidden');
+    }
 
     // Notify SketchComparison of newly loaded reference (syncs history badges and resets current sketch)
     if (typeof SketchComparison !== 'undefined') {
@@ -5853,6 +5929,24 @@ const UI = {
     this.wakeHud();
   },
 
+  renderLeechNudge(image, card) {
+    const nudgeEl = document.getElementById('session-leech-nudge');
+    if (!nudgeEl) return;
+    const isSrs = this.sessionSource === 'srs' && !this.isBoardStageOpen;
+    const isLeech = Boolean(card && ((card.lapses || 0) >= 4 || (Array.isArray(card.tags) && card.tags.includes('leech'))));
+    const hasCrop = Boolean((image && image.isChild) || (card && card.cropImage && card.cropImage.cropUrl));
+    if (isSrs && isLeech && !hasCrop) {
+      const textEl = document.getElementById('leech-nudge-text');
+      if (textEl) {
+        const lapseCount = (card && card.lapses) || 4;
+        textEl.textContent = `Trouble card (${lapseCount} lapses) — Crop area`;
+      }
+      nudgeEl.classList.remove('hidden');
+    } else {
+      nudgeEl.classList.add('hidden');
+    }
+  },
+
   clearBlurOverlay(force = false) {
     if (!force && typeof FlashRecallManager !== 'undefined' && FlashRecallManager.enabled && FlashRecallManager.phase === 'draw') {
       return; // Veil hardening: cannot clear blur overlay during BLIND_DRAW
@@ -5870,6 +5964,7 @@ const UI = {
     const imageId = SessionManager.currentImage.id;
     const deckId = SessionManager.deckId;
     const duration = this.getTimerDuration ? this.getTimerDuration() : (TimerManager.duration || 0);
+    const isRecallMode = Boolean(typeof FlashRecallManager !== 'undefined' && FlashRecallManager.enabled);
 
     ['again', 'hard', 'medium', 'easy'].forEach(diff => {
       const el = document.querySelector(`#btn-rate-${diff} .rate-interval`);
@@ -5877,7 +5972,7 @@ const UI = {
       if (diff === 'again') {
         el.textContent = '<10m';
       } else {
-        const days = CardManager.getProjectedInterval(deckId, imageId, diff, duration);
+        const days = CardManager.getProjectedInterval(deckId, imageId, diff, duration, { isRecallMode });
         el.textContent = days === 1 ? '1 day' : `${days} days`;
       }
     });
@@ -5914,16 +6009,23 @@ const UI = {
       );
     }
 
-    const duration = (typeof FlashRecallManager !== 'undefined' && FlashRecallManager.enabled && typeof FlashRecallManager.getElapsedDrillDuration === 'function')
-      ? FlashRecallManager.getElapsedDrillDuration()
-      : (this.getTimerDuration ? this.getTimerDuration() : (TimerManager.duration || 0));
+    let duration;
+    if (typeof FlashRecallManager !== 'undefined' && FlashRecallManager.enabled && typeof FlashRecallManager.getElapsedDrillDuration === 'function') {
+      duration = FlashRecallManager.getElapsedDrillDuration();
+    } else if (typeof TimerManager !== 'undefined' && TimerManager.duration > 0) {
+      duration = Math.max(1, TimerManager.duration - Math.max(0, TimerManager.remaining || 0));
+    } else {
+      duration = Math.min(1800, Math.max(5, Math.round((Date.now() - (this._cardStartTime || Date.now())) / 1000)));
+    }
 
+    const isRecallMode = Boolean(typeof FlashRecallManager !== 'undefined' && FlashRecallManager.enabled);
     CardManager.rateCard(
       SessionManager.deckId,
       image.id,
       image.name,
       difficulty,
-      duration
+      duration,
+      { isRecallMode }
     );
 
     SessionManager.sessionStats[difficulty] = (SessionManager.sessionStats[difficulty] || 0) + 1;
@@ -5985,6 +6087,10 @@ const UI = {
       FlashRecallManager.reset();
     }
     this.toggleTagDock(false);
+    const leechNudgeEl = document.getElementById('session-leech-nudge');
+    if (leechNudgeEl && leechNudgeEl.classList) leechNudgeEl.classList.add('hidden');
+    const mirroredPillEl = document.getElementById('session-mirrored-pill');
+    if (mirroredPillEl && mirroredPillEl.classList) mirroredPillEl.classList.add('hidden');
     if (typeof SketchOverlay !== 'undefined' && SketchOverlay.active) {
       SketchOverlay.clear();
     }
@@ -6247,11 +6353,13 @@ const UI = {
     const folderInput = document.getElementById('input-deck-folder');
     const newLimitInput = document.getElementById('input-deck-new-limit');
     const reviewLimitInput = document.getElementById('input-deck-review-limit');
+    const timeBudgetInput = document.getElementById('input-deck-time-budget');
     const errorEl = document.getElementById('folder-error');
 
     errorEl.classList.add('hidden');
     if (newLimitInput) newLimitInput.value = '20';
     if (reviewLimitInput) reviewLimitInput.value = '200';
+    if (timeBudgetInput) timeBudgetInput.value = '0';
 
     if (editDeckId) {
       const deck = DeckManager.getById(editDeckId);
@@ -6260,6 +6368,7 @@ const UI = {
       folderInput.value = deck.folderPath;
       if (newLimitInput && deck.newLimit !== undefined) newLimitInput.value = deck.newLimit;
       if (reviewLimitInput && deck.reviewLimit !== undefined) reviewLimitInput.value = deck.reviewLimit;
+      if (timeBudgetInput) timeBudgetInput.value = Math.max(0, parseInt(deck.dailyTimeBudgetMin, 10) || 0);
       modal.dataset.editId = editDeckId;
     } else {
       title.textContent = 'New Deck';
@@ -6283,6 +6392,8 @@ const UI = {
     const folder = document.getElementById('input-deck-folder').value.trim();
     const newLimit = document.getElementById('input-deck-new-limit').value;
     const reviewLimit = document.getElementById('input-deck-review-limit').value;
+    const timeBudgetEl = document.getElementById('input-deck-time-budget');
+    const dailyTimeBudgetMin = timeBudgetEl ? timeBudgetEl.value : 0;
     const errorEl = document.getElementById('folder-error');
 
     if (!name || !folder) return;
@@ -6308,10 +6419,10 @@ const UI = {
       }
       this.cachedImages = null;
       this.cachedImagesDeckId = null;
-      DeckManager.update(editId, name, folder, newLimit, reviewLimit);
+      DeckManager.update(editId, name, folder, newLimit, reviewLimit, dailyTimeBudgetMin);
       this.showToast('Deck updated', 'pencil');
     } else {
-      DeckManager.create(name, folder, newLimit, reviewLimit);
+      DeckManager.create(name, folder, newLimit, reviewLimit, dailyTimeBudgetMin);
       this.showToast('Deck created', 'sparkles');
     }
 
